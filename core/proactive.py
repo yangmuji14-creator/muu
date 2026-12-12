@@ -64,8 +64,12 @@ class ProactiveMessenger:
         self._active_end = cfg.get("proactive_active_end", 23)      # 默认晚上11点
 
         # ── 随机间隔（分钟）──
-        self._interval_min = cfg.get("proactive_interval_min", 30)   # 最少隔30分钟
-        self._interval_max = cfg.get("proactive_interval_max", 180)  # 最多隔180分钟
+        interval_min = cfg.get("proactive_interval_min", 30)   # 最少隔30分钟
+        interval_max = cfg.get("proactive_interval_max", 180)  # 最多隔180分钟
+        if interval_min > interval_max:
+            interval_min, interval_max = interval_max, interval_min
+        self._interval_min = interval_min
+        self._interval_max = interval_max
 
         # LLM 生成回调（由 app 注入）
         self._llm_generate: Callable[..., Awaitable[str]] | None = None
@@ -113,12 +117,18 @@ class ProactiveMessenger:
 
     def _pick_next_interval(self) -> timedelta:
         """随机选取下次触发间隔"""
-        minutes = random.randint(self._interval_min, self._interval_max)
+        low = min(self._interval_min, self._interval_max)
+        high = max(self._interval_min, self._interval_max)
+        minutes = random.randint(low, high)
         return timedelta(minutes=minutes)
 
     def _is_in_active_window(self, now: datetime) -> bool:
-        """当前时间是否在活跃窗口内"""
-        return self._active_start <= now.hour < self._active_end
+        """当前时间是否在活跃窗口内（支持跨夜窗口，如 22:00 ~ 06:00）"""
+        if self._active_start == self._active_end:
+            return False
+        if self._active_start < self._active_end:
+            return self._active_start <= now.hour < self._active_end
+        return now.hour >= self._active_start or now.hour < self._active_end
 
     def _can_fire(self, user_id: str, now: datetime) -> bool:
         """检查间隔是否已过，可以触发（按用户独立计时）"""

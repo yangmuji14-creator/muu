@@ -10,6 +10,18 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+
+def _extract_account_id(user_id: str) -> str | None:
+    """Extract account_id from composite user_id without top-level circular imports."""
+    try:
+        from core.config import parse_uid
+        return parse_uid(user_id).get("account_id") or None
+    except Exception:
+        parts = str(user_id or "").split("::")
+        if len(parts) == 3 and parts[0] == "wechat" and parts[1]:
+            return parts[1]
+        return None
+
 if TYPE_CHECKING:
     from core.app import AppComponents
     from core.chat.pipeline import ChatPipeline
@@ -73,7 +85,8 @@ class DebounceState:
             reply, _ = await self.pipeline.process(
                 self.user_id, combined, self.persona_id, **kwargs,
             )
-            adapter = self.manager.get(self.platform)
+            account_id = _extract_account_id(self.user_id)
+            adapter = self.manager.get(self.platform, account_id)
             if adapter:
                 await _send_segments(adapter, self.user_id, reply)
         except Exception as e:

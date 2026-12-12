@@ -21,6 +21,7 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
@@ -61,7 +62,7 @@ class MemoryStorage:
     def _init_db(self):
         """建表（线程安全）"""
         from core.storage.db import open_db
-        with open_db(self._db_path) as conn:
+        with closing(open_db(self._db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS memories (
                     user_id        TEXT NOT NULL,

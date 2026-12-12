@@ -50,24 +50,89 @@ class UnifiedAffectionStorage:
         # RLock：update/apply_decay 的异常兜底路径可能再次取锁读值，
         # 用可重入锁避免 except 分支自锁死锁（曾评审发现的挂死隐患）。
         self._lock = threading.RLock()
+        self._local = threading.local()
+        self._connections: list[sqlite3.Connection] = []
+        self._fixed_conn: sqlite3.Connection | None = None
+        self._db_path: str | None = None
 
         if isinstance(data_dir_or_conn, sqlite3.Connection):
             # 测试注入 — 使用已存在的连接（fixture 已创建表）
-            self._conn: sqlite3.Connection = data_dir_or_conn
+            self._fixed_conn = data_dir_or_conn
             self._owns_conn = False
         else:
             self._owns_conn = True
             if isinstance(data_dir_or_conn, str) and data_dir_or_conn == ":memory:":
-                db_path = ":memory:"
+                self._db_path = ":memory:"
+                conn = open_db(":memory:")
+                conn.execute(CREATE_TABLE_SQL)
+                conn.commit()
+                self._fixed_conn = conn
+                self._connections.append(conn)
             else:
                 data_dir = Path(data_dir_or_conn)
                 data_dir.mkdir(parents=True, exist_ok=True)
                 from core.storage.db import get_db_path
-                db_path = str(get_db_path(data_dir))
+                self._db_path = str(get_db_path(data_dir))
+                conn = self._get_or_create_thread_conn()
+                conn.execute(CREATE_TABLE_SQL)
+                conn.commit()
 
-            self._conn = open_db(db_path)
-            self._conn.execute(CREATE_TABLE_SQL)
-            self._conn.commit()
+    def _get_or_create_thread_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(conn, "_closed", False):
+            assert self._db_path is not None
+            conn = open_db(self._db_path)
+            self._local.conn = conn
+            with self._lock:
+                self._connections.append(conn)
+        return conn
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        """线程本地 SQLite 连接（文件模式按线程隔离，内存/注入模式复用固定连接）。"""
+        override = getattr(self._local, "override", None)
+        if override is not None:
+            return override
+        if self._fixed_conn is not None:
+            return self._fixed_conn
+        return self._get_or_create_thread_conn()
+
+    @_conn.setter
+    def _conn(self, value: Any) -> None:
+        """允许测试注入连接替身（仅影响当前线程）。"""
+        self._local.override = value
+
+    def close(self) -> None:
+        """关闭当前线程连接及本实例持有的连接。"""
+        if hasattr(self._local, "override"):
+            self._local.override = None
+        local_conn = getattr(self._local, "conn", None)
+        if local_conn is not None:
+            try:
+                local_conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+        if not self._owns_conn:
+            return
+        with self._lock:
+            if self._fixed_conn is not None:
+                try:
+                    self._fixed_conn.close()
+                except Exception:
+                    pass
+                self._fixed_conn = None
+            remaining: list[sqlite3.Connection] = []
+            for conn in self._connections:
+                if getattr(conn, "_closed", False):
+                    continue
+                try:
+                    conn.close()
+                except sqlite3.ProgrammingError:
+                    remaining.append(conn)
+                except Exception:
+                    pass
+            self._connections = remaining
 
     # ── 内部辅助 ─────────────────────────────────────────────
 

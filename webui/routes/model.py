@@ -20,9 +20,111 @@ from loguru import logger  # noqa: F401
 from aiohttp import web
 
 from webui.routes.common import *  # noqa: F401,F403
+from webui.routes import settings_store as _settings_store
 
 
 def register(routes, app_components):
+
+    def _sync_active_llm(
+        new_llm,
+        *,
+        multimodal_declared: str | None = None,
+        call_activate: bool = True,
+    ) -> None:
+        """将当前生效的主 LLM 同步（或清空）到所有运行中组件。"""
+        handler = getattr(app_components, "handler", None)
+        if new_llm is not None and call_activate and handler is not None and hasattr(handler, "activate_default_model"):
+            try:
+                handler.activate_default_model()
+            except Exception as exc:
+                logger.warning(f"activate_default_model failed during sync: {exc}")
+
+        pipeline = getattr(handler, "pipeline", None)
+        if pipeline is not None:
+            if hasattr(pipeline, "set_llm"):
+                pipeline.set_llm(new_llm)
+            elif hasattr(pipeline, "_llm"):
+                pipeline._llm = new_llm
+
+        vision = getattr(app_components, "vision_manager", None)
+        if vision is not None:
+            if hasattr(vision, "update_main_model"):
+                vision.update_main_model(new_llm)
+            elif hasattr(vision, "_main_model"):
+                vision._main_model = new_llm
+            if multimodal_declared is not None and hasattr(vision, "set_multimodal_declared"):
+                vision.set_multimodal_declared(multimodal_declared)
+
+        life_summary = getattr(app_components, "life_summary", None)
+        if life_summary is not None and hasattr(life_summary, "configure_diary_generation"):
+            life_summary.configure_diary_generation(
+                llm=new_llm,
+                persona_loader=getattr(
+                    app_components,
+                    "persona_loader",
+                    getattr(life_summary, "_persona_loader", None),
+                ),
+                memory_mgr=getattr(
+                    app_components,
+                    "memory_mgr",
+                    getattr(life_summary, "_memory_mgr", None),
+                ),
+                mood_engine=getattr(
+                    app_components,
+                    "mood_manager",
+                    getattr(life_summary, "_mood_engine", None),
+                ),
+            )
+
+        proactive = getattr(app_components, "proactive", None)
+        if proactive is not None and hasattr(proactive, "set_llm_generator"):
+            if new_llm is not None and hasattr(new_llm, "chat"):
+                async def _proactive_gen(
+                    system_prompt: str,
+                    user_prompt: str,
+                    max_tokens: int = 200,
+                    temperature: float = 0.95,
+                    _llm=new_llm,
+                ) -> str:
+                    resp = await _llm.chat(
+                        messages=[{"role": "user", "content": user_prompt}],
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    return getattr(resp, "content", "") or ""
+                proactive.set_llm_generator(_proactive_gen)
+            else:
+                proactive.set_llm_generator(None)
+
+        poster = getattr(app_components, "moments_poster", None)
+        if poster is not None:
+            if new_llm is not None and hasattr(new_llm, "chat"):
+                async def _poster_gen(
+                    system_prompt: str,
+                    user_prompt: str,
+                    max_tokens: int = 400,
+                    temperature: float = 0.95,
+                    _llm=new_llm,
+                ) -> str:
+                    resp = await _llm.chat(
+                        messages=[{"role": "user", "content": user_prompt}],
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    return getattr(resp, "content", "") or ""
+                poster._generate_fn = _poster_gen
+            else:
+                poster._generate_fn = None
+
+        adapter_manager = getattr(app_components, "adapter_manager", None)
+        for adapter in (getattr(adapter_manager, "_adapters", None) or {}).values():
+            try:
+                adapter._main_model = new_llm
+            except Exception:
+                pass
+
     @routes.get("/api/model")
     async def get_model(_request):
         """返回当前模型 + 可用模型列表（含各自的多模态声明与地址）。
@@ -120,7 +222,7 @@ def register(routes, app_components):
 
     @routes.post("/api/model")
     async def post_model(request):
-        """切换默认模型（写 settings.json，下次启动生效，不热切换）。"""
+        """切换默认模型（写 settings.json 并尝试热同步到运行中组件）。"""
         try:
             body = await request.json()
         except Exception:
@@ -130,7 +232,10 @@ def register(routes, app_components):
             if not model:
                 return web.json_response({"error": "model required"}, status=400)
             settings = _load_settings()
-            available = list(settings.get("models", {}).keys())
+            models = settings.get("models", {})
+            if not isinstance(models, dict):
+                models = {}
+            available = list(models.keys())
             if model not in available:
                 return web.json_response(
                     {"error": f"model not found: {model}", "available": available},
@@ -138,11 +243,37 @@ def register(routes, app_components):
                 )
             settings["default_model"] = model
             _save_settings(settings)
-            logger.info(f"WebUI model switched to {model} (effective on next restart)")
+            hot = False
+            registry = getattr(app_components, "registry", None)
+            if registry is not None:
+                try:
+                    if hasattr(registry, "load_config"):
+                        registry.load_config(_settings_store.SETTINGS_PATH)
+                    elif hasattr(registry, "_default_model"):
+                        registry._default_model = model
+                    new_llm = registry.get(model) if hasattr(registry, "get") else None
+                    if new_llm is not None:
+                        declared = str(
+                            (models.get(model) or {}).get("multimodal") or "auto"
+                        ).strip().lower()
+                        _sync_active_llm(
+                            new_llm,
+                            multimodal_declared=declared,
+                            call_activate=True,
+                        )
+                        hot = True
+                except Exception as e:
+                    logger.warning(f"WebUI post_model hot switch failed: {e}")
+            logger.info(
+                f"WebUI model switched to {model} "
+                f"({'hot' if hot else 'effective on next restart'})"
+            )
             return web.json_response({
                 "ok": True,
-                "message": "模型已切换，下次启动生效",
+                "message": "模型已切换，立即生效" if hot else "模型已切换，下次启动生效",
                 "current": model,
+                "hot_switched": hot,
+                "restart_required": not hot,
             })
         except Exception as e:
             logger.error(f"WebUI post_model error: {e}")
@@ -252,13 +383,17 @@ def register(routes, app_components):
             registry = getattr(app_components, "registry", None)
             if registry is not None and hasattr(registry, "load_config"):
                 try:
-                    registry.load_config(SETTINGS_PATH)
-                    handler = getattr(app_components, "handler", None)
-                    if handler is not None and hasattr(handler, "activate_default_model"):
-                        handler.activate_default_model()
-                    vision = getattr(app_components, "vision_manager", None)
-                    if vision is not None and hasattr(vision, "update_main_model"):
-                        vision.update_main_model(registry.get())
+                    registry.load_config(_settings_store.SETTINGS_PATH)
+                    if getattr(registry, "available_models", None):
+                        cur_key = settings.get("default_model")
+                        declared = str(
+                            (models.get(cur_key) or {}).get("multimodal") or "auto"
+                        ).strip().lower()
+                        _sync_active_llm(
+                            registry.get(),
+                            multimodal_declared=declared,
+                            call_activate=True,
+                        )
                 except Exception as e:
                     logger.warning(f"provider add registry reload failed: {e}")
                     restart_required = True
@@ -583,26 +718,27 @@ def register(routes, app_components):
                         new_llm = registry.reload_entry(target_key, models[target_key])
                         if new_llm is not None:
                             hot = True
-                            # 同步所有持有旧实例的组件
-                            _handler = getattr(app_components, "handler", None)
-                            _pipeline = getattr(_handler, "pipeline", None)
-                            if _pipeline is not None and hasattr(_pipeline, "_llm"):
-                                _pipeline._llm = new_llm
-                            vision = getattr(app_components, "vision_manager", None)
-                            if vision is not None:
-                                if hasattr(vision, "update_main_model"):
-                                    vision.update_main_model(new_llm)
-                                # 换模型必须同步换「多模态」声明——旧声明属于上一个模型
-                                if hasattr(vision, "set_multimodal_declared"):
-                                    vision.set_multimodal_declared(
-                                        str(models[target_key].get("multimodal") or "no")
-                                    )
-                            _am = getattr(app_components, "adapter_manager", None)
-                            for _ad in (getattr(_am, "_adapters", None) or {}).values():
-                                try:
-                                    _ad._main_model = new_llm
-                                except Exception:
-                                    pass
+                            # 同步所有持有旧实例的组件（含 activate_default_model / vision /
+                            # life_summary / proactive / moments_poster / adapters）
+                            _sync_active_llm(
+                                new_llm,
+                                multimodal_declared=str(
+                                    models[target_key].get("multimodal") or "no"
+                                ),
+                                call_activate=True,
+                            )
+                    elif registry is not None and hasattr(registry, "load_config"):
+                        registry.load_config(_settings_store.SETTINGS_PATH)
+                        new_llm = registry.get(target_key) if hasattr(registry, "get") else None
+                        if new_llm is not None:
+                            hot = True
+                            _sync_active_llm(
+                                new_llm,
+                                multimodal_declared=str(
+                                    models[target_key].get("multimodal") or "no"
+                                ),
+                                call_activate=True,
+                            )
                 except Exception as e:
                     logger.warning(f"hot switch main model failed: {e}")
                 if not hot:
@@ -809,21 +945,27 @@ def register(routes, app_components):
             registry = getattr(app_components, "registry", None)
             if registry is not None and hasattr(registry, "load_config"):
                 try:
-                    registry.load_config(SETTINGS_PATH)
-                    handler = getattr(app_components, "handler", None)
+                    registry.load_config(_settings_store.SETTINGS_PATH)
                     remaining = list(getattr(registry, "available_models", []))
-                    if handler is not None and remaining:
-                        if hasattr(handler, "activate_default_model"):
-                            handler.activate_default_model()
-                        vision = getattr(app_components, "vision_manager", None)
-                        if vision is not None and hasattr(vision, "update_main_model"):
-                            vision.update_main_model(registry.get())
-                    elif handler is not None:
+                    if remaining:
+                        new_llm = registry.get()
+                        cur_key = settings.get("default_model")
+                        declared = str(
+                            (models.get(cur_key) or {}).get("multimodal") or "auto"
+                        ).strip().lower()
+                        _sync_active_llm(
+                            new_llm,
+                            multimodal_declared=declared,
+                            call_activate=True,
+                        )
+                    else:
                         # 一个模型都不剩：不能调 activate_default_model（registry.get() 会抛），
-                        # 只把 pipeline 的 llm 摘掉，下一次请求走「请先配置模型」。
-                        pipeline = getattr(handler, "pipeline", None)
-                        if pipeline is not None and hasattr(pipeline, "set_llm"):
-                            pipeline.set_llm(None)
+                        # 将所有组件上的 LLM 引用清空，下一次请求走「请先配置模型」。
+                        _sync_active_llm(
+                            None,
+                            multimodal_declared="auto",
+                            call_activate=False,
+                        )
                     restart_required = False
                 except Exception as e:
                     logger.warning(f"provider delete registry reload failed: {e}")

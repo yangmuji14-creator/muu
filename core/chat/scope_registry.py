@@ -131,7 +131,7 @@ class ScopeExecutionRegistry:
             key = (scope_id, request_id)
             inflight = self._inflight.get(key)
             if inflight is not None:
-                return await inflight
+                return await asyncio.shield(inflight)
             if key in self._results:
                 return self._results[key]
 

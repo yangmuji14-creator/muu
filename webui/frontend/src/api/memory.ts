@@ -32,16 +32,23 @@ export interface LifeSummaryItem {
 }
 
 export interface MemoryStatus {
+  ready?: boolean;
   available?: boolean;
   loaded?: boolean;
+  dimension?: number;
+  model_source?: string;
   model?: string;
+  error?: string | null;
   total?: number;
   indexed?: number;
+  missing?: number;
+  orphaned?: number;
   coverage?: number;
   [key: string]: unknown;
 }
 
 export interface SemanticSearchResult {
+  memory_id?: string;
   id?: string;
   content: string;
   score?: number;

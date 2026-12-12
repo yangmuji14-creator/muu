@@ -53,14 +53,18 @@ def register(routes, app_components):
             body = await request.json()
         except Exception:
             return web.json_response({"ok": False, "code": "invalid_json", "message": "请求格式不正确"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "code": "invalid_json", "message": "请求格式不正确"}, status=400)
         provider = str(body.get("provider") or "").strip()
         spec = get_provider_spec(provider)
-        if spec is None:
+        base_url = str(body.get("base_url") or (spec.base_url if spec is not None else "")).strip()
+        model_name = str(body.get("model_name") or (spec.default_model if spec is not None else "")).strip()
+        if spec is None and not base_url:
             return web.json_response({"ok": False, "code": "provider", "message": "暂不支持这个服务商"}, status=400)
         result = await test_provider_connection(
-            base_url=str(body.get("base_url") or spec.base_url),
+            base_url=base_url,
             api_key=str(body.get("api_key") or ""),
-            model_name=str(body.get("model_name") or spec.default_model),
+            model_name=model_name,
         )
         return web.json_response(result, status=200 if result.get("ok") else 400)
 

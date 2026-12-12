@@ -5,12 +5,16 @@
 """
 
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 import re
 from typing import Any
 
 from loguru import logger
+
+_active_topic_scope: ContextVar[str] = ContextVar("topic_tracker_scope", default="default")
 
 
 @dataclass
@@ -56,26 +60,73 @@ class TopicTracker:
 
     def __init__(self, max_topics: int = 5):
         self._max_topics = max_topics
-        self._topics: deque[TopicState] = deque(maxlen=max_topics)
-        self._recent_keywords: deque[set[str]] = deque(maxlen=10)
+        self._topics_by_scope: dict[str, deque[TopicState]] = {}
+        self._keywords_by_scope: dict[str, deque[set[str]]] = {}
 
-    def update(self, user_message: str, assistant_reply: str = "") -> None:
+    def _resolve_scope(self, scope_id: str | None = None, user_id: str | None = None) -> str:
+        return scope_id or user_id or _active_topic_scope.get() or "default"
+
+    def _get_topics(self, scope_key: str) -> deque[TopicState]:
+        topics = self._topics_by_scope.get(scope_key)
+        if topics is None:
+            topics = deque(maxlen=self._max_topics)
+            self._topics_by_scope[scope_key] = topics
+        return topics
+
+    def _get_keywords(self, scope_key: str) -> deque[set[str]]:
+        keywords = self._keywords_by_scope.get(scope_key)
+        if keywords is None:
+            keywords = deque(maxlen=10)
+            self._keywords_by_scope[scope_key] = keywords
+        return keywords
+
+    @property
+    def _topics(self) -> deque[TopicState]:
+        return self._get_topics(self._resolve_scope())
+
+    @property
+    def _recent_keywords(self) -> deque[set[str]]:
+        return self._get_keywords(self._resolve_scope())
+
+    @contextmanager
+    def scope(self, scope_id: str | None):
+        """为当前异步/线程上下文绑定活跃话题作用域。"""
+        token = _active_topic_scope.set(scope_id or "default")
+        try:
+            yield
+        finally:
+            _active_topic_scope.reset(token)
+
+    def update(
+        self,
+        user_message: str,
+        assistant_reply: str = "",
+        *,
+        scope_id: str | None = None,
+        user_id: str | None = None,
+    ) -> None:
         """根据对话更新话题
 
         Args:
             user_message: 用户消息
             assistant_reply: AI 回复（可选，用于更准确的话题检测）
+            scope_id: 会话作用域 ID（缺省回退到当前上下文或 "default"）
+            user_id: 用户 ID（scope_id 的兼容别名）
         """
+        scope_key = self._resolve_scope(scope_id, user_id)
+        topics = self._get_topics(scope_key)
+        recent_keywords = self._get_keywords(scope_key)
+
         # 提取用户消息中的关键词
         keywords = self._extract_keywords(user_message)
         if not keywords:
             return
 
-        self._recent_keywords.append(keywords)
+        recent_keywords.append(keywords)
 
         # 更新已有话题或创建新话题
         matched = False
-        for topic in self._topics:
+        for topic in topics:
             topic_keywords = self._extract_keywords(topic.topic)
             overlap = keywords & topic_keywords
             if overlap:
@@ -91,49 +142,68 @@ class TopicTracker:
             # 创建新话题
             topic_text = " ".join(list(keywords)[:3])
             new_topic = TopicState(topic=topic_text)
-            self._topics.append(new_topic)
-            logger.debug(f"New topic detected: {topic_text}")
+            topics.append(new_topic)
+            logger.debug(f"New topic detected [{scope_key}]: {topic_text}")
 
-    def get_current_topic(self) -> str:
+    def get_current_topic(
+        self, scope_id: str | None = None, *, user_id: str | None = None,
+    ) -> str:
         """获取当前最活跃的话题"""
-        if not self._topics:
+        topics = self._topics_by_scope.get(self._resolve_scope(scope_id, user_id))
+        if not topics:
             return ""
         # 返回最后提及的话题
-        return self._topics[-1].topic
+        return topics[-1].topic
 
-    def get_all_topics(self) -> list[str]:
+    def get_all_topics(
+        self, scope_id: str | None = None, *, user_id: str | None = None,
+    ) -> list[str]:
         """获取所有活跃话题"""
-        return [t.topic for t in self._topics]
+        topics = self._topics_by_scope.get(self._resolve_scope(scope_id, user_id))
+        if not topics:
+            return []
+        return [t.topic for t in topics]
 
-    def get_topic_context(self) -> str:
+    def get_topic_context(
+        self, scope_id: str | None = None, *, user_id: str | None = None,
+    ) -> str:
         """生成话题上下文 prompt
 
         Returns:
             格式化的话题上下文文本，用于注入 system prompt
         """
-        if not self._topics:
+        topics = self._topics_by_scope.get(self._resolve_scope(scope_id, user_id))
+        if not topics:
             return ""
 
         lines = ["【对话话题追踪】"]
-        for i, topic in enumerate(reversed(list(self._topics)), 1):
+        for i, topic in enumerate(reversed(list(topics)), 1):
             marker = "（当前）" if i == 1 else ""
             lines.append(f"- {topic.topic}{marker}（提及 {topic.mention_count} 次）")
 
         return "\n".join(lines)
 
-    def is_topic_shift(self, user_message: str) -> bool:
+    def is_topic_shift(
+        self,
+        user_message: str,
+        scope_id: str | None = None,
+        *,
+        user_id: str | None = None,
+    ) -> bool:
         """检测是否发生了话题切换
 
         Args:
             user_message: 用户新消息
+            scope_id: 会话作用域 ID
 
         Returns:
             True 表示话题发生了切换
         """
-        if not self._topics:
+        topics = self._topics_by_scope.get(self._resolve_scope(scope_id, user_id))
+        if not topics:
             return False
 
-        current_topic = self._topics[-1]
+        current_topic = topics[-1]
         current_keywords = self._extract_keywords(current_topic.topic)
         new_keywords = self._extract_keywords(user_message)
 
@@ -173,15 +243,24 @@ class TopicTracker:
 
         return words
 
-    def get_stats(self) -> dict[str, Any]:
+    def get_stats(
+        self, scope_id: str | None = None, *, user_id: str | None = None,
+    ) -> dict[str, Any]:
         """获取话题统计信息"""
+        scope_key = self._resolve_scope(scope_id, user_id)
+        topics = self._topics_by_scope.get(scope_key)
         return {
-            "active_topics": len(self._topics),
-            "current_topic": self.get_current_topic(),
-            "all_topics": self.get_all_topics(),
+            "active_topics": len(topics) if topics else 0,
+            "current_topic": self.get_current_topic(scope_key),
+            "all_topics": self.get_all_topics(scope_key),
         }
 
-    def clear(self) -> None:
-        """清空话题追踪"""
-        self._topics.clear()
-        self._recent_keywords.clear()
+    def clear(
+        self, scope_id: str | None = None, *, user_id: str | None = None,
+    ) -> None:
+        """清空指定作用域的话题追踪"""
+        scope_key = self._resolve_scope(scope_id, user_id)
+        if scope_key in self._topics_by_scope:
+            self._topics_by_scope[scope_key].clear()
+        if scope_key in self._keywords_by_scope:
+            self._keywords_by_scope[scope_key].clear()

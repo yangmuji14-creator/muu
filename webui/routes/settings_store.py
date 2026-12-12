@@ -170,10 +170,21 @@ def _apply_live(app, values: dict) -> None:
             if key in values:
                 cfg[key] = values[key]
 
-    # 3. 主动消息开关热更新
+    # 3. 主动消息开关与活跃窗口/间隔热更新
     if hasattr(app, "proactive") and app.proactive is not None:
         if "proactive_enabled" in values:
             app.proactive.enabled = values["proactive_enabled"]
+        for key, attr in (
+            ("proactive_active_start", "_active_start"),
+            ("proactive_active_end", "_active_end"),
+            ("proactive_interval_min", "_interval_min"),
+            ("proactive_interval_max", "_interval_max"),
+        ):
+            if key in values:
+                try:
+                    setattr(app.proactive, attr, int(values[key]))
+                except (TypeError, ValueError):
+                    pass
 
     # 3.5 去抖延迟热更新（review P2-10）：此前只改 config dict，而 DebounceManager
     # 及其每个 state 在构造时复制了值，运行中改设置实际不生效、重启才生效。

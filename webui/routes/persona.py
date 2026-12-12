@@ -20,6 +20,19 @@ from loguru import logger  # noqa: F401
 from aiohttp import web
 
 from webui.routes.common import *  # noqa: F401,F403
+from webui.routes.state_scope import _storage_user_id_from_binding
+
+_PERSONA_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+AVATAR_CONTENT_TYPE_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
+AVATAR_MAX_SIZE = 2 * 1024 * 1024  # 2MB
+
+
+def _is_valid_persona_id(persona_id: str) -> bool:
+    return bool(persona_id and _PERSONA_ID_RE.fullmatch(persona_id))
 
 
 def register(routes, app_components):
@@ -60,60 +73,8 @@ def register(routes, app_components):
             logger.error(f"WebUI list_personas error: {e}")
             return web.json_response({"error": str(e)}, status=500)
 
-    @routes.get("/api/persona/{persona_id}")
-    async def get_persona(request):
-        """返回单个人设的 USER_FIELDS（脱敏，不含 ADVANCED_FIELDS）。"""
-        persona_id = request.match_info["persona_id"]
-        try:
-            persona = app_components.persona_loader.get(persona_id)
-            if not persona:
-                return web.json_response({"error": "persona not found"}, status=404)
-            data = {f: getattr(persona, f, None) for f in app_components.persona_loader.USER_FIELDS}
-            data["id"] = persona.id
-            return web.json_response(data)
-        except Exception as e:
-            logger.error(f"WebUI get_persona error: {e}")
-            return web.json_response({"error": str(e)}, status=500)
-
-    @routes.get("/api/persona/{persona_id}/advanced")
-    async def get_persona_advanced(request):
-        """返回单个人设的 ADVANCED_FIELDS（高级折叠区用）。"""
-        persona_id = request.match_info["persona_id"]
-        try:
-            persona = app_components.persona_loader.get(persona_id)
-            if not persona:
-                return web.json_response({"error": "persona not found"}, status=404)
-            data = {f: getattr(persona, f, None) for f in app_components.persona_loader.ADVANCED_FIELDS}
-            return web.json_response(data)
-        except Exception as e:
-            logger.error(f"WebUI get_persona_advanced error: {e}")
-            return web.json_response({"error": str(e)}, status=500)
-
-    @routes.post("/api/persona/{persona_id}")
-    async def update_persona(request):
-        """更新人设字段。body: {"fields": {field: value, ...}}。
-        fields 的 key 必须在 USER_FIELDS ∪ ADVANCED_FIELDS 内。
-        """
-        persona_id = request.match_info["persona_id"]
-        try:
-            persona = app_components.persona_loader.get(persona_id)
-            if not persona:
-                return web.json_response({"error": "persona not found"}, status=404)
-            body = await request.json()
-            fields = body.get("fields", {})
-            loader = app_components.persona_loader
-            allowed = loader.USER_FIELDS | loader.ADVANCED_FIELDS
-            invalid = set(fields.keys()) - allowed
-            if invalid:
-                return web.json_response(
-                    {"error": f"invalid fields: {invalid}"}, status=400
-                )
-            updated = loader.update(persona_id, **fields)
-            return web.json_response({"ok": True, "persona": {"id": updated.id, "name": updated.name}})
-        except Exception as e:
-            logger.error(f"WebUI update_persona error: {e}")
-            return web.json_response({"error": str(e)}, status=500)
-
+    # 注意：固定路径 /api/persona/tags 与 /api/persona/tags/preview 必须注册在
+    # /api/persona/{persona_id} 之前，否则会被动态路由吞掉。
     @routes.get("/api/persona/tags")
     async def get_persona_tags(_request):
         """返回性格标签选择器所需的全部元数据。
@@ -171,9 +132,14 @@ def register(routes, app_components):
         并确认过的那句话。
         """
         try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        try:
             from core.persona.tags import preview_persona_tags
 
-            body = await request.json()
             tags = body.get("tags") or []
             if not isinstance(tags, list):
                 tags = [tags]
@@ -181,6 +147,60 @@ def register(routes, app_components):
             return web.json_response(preview_persona_tags(tags))
         except Exception as e:
             logger.error(f"WebUI preview_persona_tags error: {e}")
+            return web.json_response({"error": str(e)}, status=500)
+
+    @routes.get("/api/persona/{persona_id}")
+    async def get_persona(request):
+        """返回单个人设的 USER_FIELDS（脱敏，不含 ADVANCED_FIELDS）。"""
+        persona_id = request.match_info["persona_id"]
+        try:
+            persona = app_components.persona_loader.get(persona_id)
+            if not persona:
+                return web.json_response({"error": "persona not found"}, status=404)
+            data = {f: getattr(persona, f, None) for f in app_components.persona_loader.USER_FIELDS}
+            data["id"] = persona.id
+            return web.json_response(data)
+        except Exception as e:
+            logger.error(f"WebUI get_persona error: {e}")
+            return web.json_response({"error": str(e)}, status=500)
+
+    @routes.get("/api/persona/{persona_id}/advanced")
+    async def get_persona_advanced(request):
+        """返回单个人设的 ADVANCED_FIELDS（高级折叠区用）。"""
+        persona_id = request.match_info["persona_id"]
+        try:
+            persona = app_components.persona_loader.get(persona_id)
+            if not persona:
+                return web.json_response({"error": "persona not found"}, status=404)
+            data = {f: getattr(persona, f, None) for f in app_components.persona_loader.ADVANCED_FIELDS}
+            return web.json_response(data)
+        except Exception as e:
+            logger.error(f"WebUI get_persona_advanced error: {e}")
+            return web.json_response({"error": str(e)}, status=500)
+
+    @routes.post("/api/persona/{persona_id}")
+    async def update_persona(request):
+        """更新人设字段。body: {"fields": {field: value, ...}}。
+        fields 的 key 必须在 USER_FIELDS ∪ ADVANCED_FIELDS 内。
+        """
+        persona_id = request.match_info["persona_id"]
+        try:
+            persona = app_components.persona_loader.get(persona_id)
+            if not persona:
+                return web.json_response({"error": "persona not found"}, status=404)
+            body = await request.json()
+            fields = body.get("fields", {})
+            loader = app_components.persona_loader
+            allowed = loader.USER_FIELDS | loader.ADVANCED_FIELDS
+            invalid = set(fields.keys()) - allowed
+            if invalid:
+                return web.json_response(
+                    {"error": f"invalid fields: {invalid}"}, status=400
+                )
+            updated = loader.update(persona_id, **fields)
+            return web.json_response({"ok": True, "persona": {"id": updated.id, "name": updated.name}})
+        except Exception as e:
+            logger.error(f"WebUI update_persona error: {e}")
             return web.json_response({"error": str(e)}, status=500)
 
     @routes.post("/api/persona")
@@ -213,8 +233,13 @@ def register(routes, app_components):
                 # 也会让磁盘文件名难以辨认。以字母开头才用作前缀。
                 if not (base.isascii() and base[0].isalpha()):
                     base = "persona"
+                base = base[:57]
                 persona_id = f"{base}_{uuid.uuid4().hex[:6]}"
                 generated = True
+            elif not _is_valid_persona_id(persona_id):
+                return web.json_response(
+                    {"error": "invalid persona_id"}, status=400
+                )
 
             loader = app_components.persona_loader
             if loader.get(persona_id):
@@ -266,6 +291,8 @@ def register(routes, app_components):
         T13: PersonaLoader.delete 自动清理 avatar 孤儿文件。
         """
         persona_id = request.match_info["persona_id"]
+        if not _is_valid_persona_id(persona_id):
+            return web.json_response({"error": "invalid persona_id"}, status=400)
         loader = app_components.persona_loader
         if not loader.get(persona_id):
             return web.json_response({"error": "persona not found"}, status=404)
@@ -302,24 +329,23 @@ def register(routes, app_components):
 
     # ────────── 人设头像 ──────────
 
-    AVATAR_CONTENT_TYPE_EXT = {
-        "image/png": "png",
-        "image/jpeg": "jpg",
-        "image/webp": "webp",
-    }
-    AVATAR_MAX_SIZE = 2 * 1024 * 1024  # 2MB
-
     @routes.post("/api/persona/{persona_id}/avatar")
     async def upload_persona_avatar(request):
         """上传人设头像。multipart/form-data, field 'file', <2MB, png/jpg/webp。
         保存为 data/avatars/{persona_id}.{ext}，更新 personas.json 的 avatar 字段。
         """
         persona_id = request.match_info["persona_id"]
+        if not _is_valid_persona_id(persona_id):
+            return web.json_response({"error": "invalid persona_id"}, status=400)
         loader = app_components.persona_loader
         if not loader.get(persona_id):
             return web.json_response({"error": "persona not found"}, status=404)
 
-        reader = await request.multipart()
+        try:
+            reader = await request.multipart()
+        except (AssertionError, ValueError):
+            return web.json_response({"error": "invalid multipart request"}, status=400)
+
         file_part = None
         async for part in reader:
             if part.name == "file":
@@ -328,7 +354,12 @@ def register(routes, app_components):
         if file_part is None:
             return web.json_response({"error": "no file field"}, status=400)
 
-        content_type = file_part.headers.get("Content-Type", "")
+        content_type = (
+            (file_part.headers.get("Content-Type") or "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
         ext = AVATAR_CONTENT_TYPE_EXT.get(content_type)
         if ext is None:
             return web.json_response(
@@ -336,29 +367,36 @@ def register(routes, app_components):
             )
 
         AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-        # 清理旧文件（扩展名变更时防止残留）
-        for old in AVATAR_DIR.glob(f"{persona_id}.*"):
-            old.unlink(missing_ok=True)
-
+        temp_path = AVATAR_DIR / f".tmp_{persona_id}_{uuid.uuid4().hex}.{ext}"
         avatar_path = AVATAR_DIR / f"{persona_id}.{ext}"
         size = 0
         too_large = False
-        with open(avatar_path, "wb") as f:
-            while True:
-                chunk = await file_part.read_chunk()
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > AVATAR_MAX_SIZE:
-                    too_large = True
-                    break
-                f.write(chunk)
+        try:
+            with open(temp_path, "wb") as f:
+                while True:
+                    chunk = await file_part.read_chunk()
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > AVATAR_MAX_SIZE:
+                        too_large = True
+                        break
+                    f.write(chunk)
 
-        if too_large:
-            avatar_path.unlink(missing_ok=True)
-            return web.json_response(
-                {"error": "file too large (max 2MB)"}, status=413
-            )
+            if too_large:
+                temp_path.unlink(missing_ok=True)
+                return web.json_response(
+                    {"error": "file too large (max 2MB)"}, status=413
+                )
+
+            # 新文件通过大小校验后，再清理旧文件并原子替换（避免失败时丢失旧头像）
+            for old in AVATAR_DIR.glob(f"{persona_id}.*"):
+                if old != temp_path and old != avatar_path:
+                    old.unlink(missing_ok=True)
+            temp_path.replace(avatar_path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
 
         avatar_url = f"/avatars/{persona_id}.{ext}"
         loader.update(persona_id, avatar=avatar_url)
@@ -371,6 +409,8 @@ def register(routes, app_components):
         persona 不存在 → 404；但仍执行孤儿文件清理。
         """
         persona_id = request.match_info["persona_id"]
+        if not _is_valid_persona_id(persona_id):
+            return web.json_response({"error": "invalid persona_id"}, status=400)
         loader = app_components.persona_loader
         persona = loader.get(persona_id)
 
@@ -531,15 +571,31 @@ def register(routes, app_components):
                     {"error": "conversation not found"}, status=404
                 )
 
-            # 清 chat_history（按 binding 推导 user_id）
+            # 清 chat_history（按 binding 推导存储 key，兼容 T13 web:default -> web_user；
+            # 仅当没有其他剩余会话共享同一存储 key 时才清空）
             chat_history = getattr(app_components, "chat_history", None)
             if chat_history is not None:
                 try:
-                    uid = _user_id_from_binding(binding)
+                    uid = _storage_user_id_from_binding(binding)
                     scope_uid = _memory_scope_from_conversation(
                         conversation_id, app_components, uid, binding.persona_id,
                     )
-                    chat_history.delete_user(scope_uid or uid)
+                    storage_key = scope_uid or uid
+                    remaining_bindings = store.list() if hasattr(store, "list") else []
+                    shared = False
+                    for other in remaining_bindings:
+                        other_uid = _storage_user_id_from_binding(other)
+                        other_scope = _memory_scope_from_conversation(
+                            getattr(other, "conversation_id", None),
+                            app_components,
+                            other_uid,
+                            getattr(other, "persona_id", None),
+                        )
+                        if (other_scope or other_uid) == storage_key:
+                            shared = True
+                            break
+                    if not shared:
+                        chat_history.delete_user(storage_key)
                 except Exception as e:
                     logger.warning(
                         f"WebUI: clean chat_history for conv {conversation_id} failed: {e}"

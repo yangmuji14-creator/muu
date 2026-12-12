@@ -238,8 +238,8 @@ export function PersonasView() {
                   type="button"
                   data-cursor="block"
                   onClick={async () => {
-                    await startNewConversation(p.id);
-                    navigate('chat');
+                    const created = await startNewConversation(p.id);
+                    if (created) navigate('chat');
                   }}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-[8px] bg-[var(--c-accent)] py-2 text-[13px] font-medium text-[var(--c-on-accent)] transition hover:bg-[var(--c-accent-hover)]"
                 >

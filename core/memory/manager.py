@@ -181,7 +181,9 @@ class MemoryManager:
                     if category is None:
                         category = llm_category
 
-        return self._add_memory_impl(user_id, content, level, category, tags, source)
+        return self._add_memory_impl(
+            user_id, content, level, category, tags, source, subject=subject,
+        )
 
     def add_memory_sync(
         self,
@@ -854,13 +856,13 @@ class MemoryManager:
             if not getattr(self, "_incomplete_index_warned", False):
                 self._incomplete_index_warned = True
                 logger.info(
-                    "Vector index incomplete for %s (%d/%d candidates indexed) — "
+                    "Vector index incomplete for {} ({}/{} candidates indexed) — "
                     "falling back to live embedding; run reindex_all() to fix",
                     user_id, len(cand_ids & set(vec_by_id)), len(cand_ids),
                 )
             else:
                 logger.debug(
-                    "Vector index incomplete for %s (%d/%d candidates indexed), "
+                    "Vector index incomplete for {} ({}/{} candidates indexed), "
                     "falling back to live embedding",
                     user_id, len(cand_ids & set(vec_by_id)), len(cand_ids),
                 )
@@ -906,13 +908,13 @@ class MemoryManager:
             if not getattr(self, "_stale_dim_warned", False):
                 self._stale_dim_warned = True
                 logger.warning(
-                    "Vector index has stale dimensions %s (query dim=%d) for %s — "
+                    "Vector index has stale dimensions {} (query dim={}) for {} — "
                     "skipping them; run reindex_all(force=True) to rebuild",
                     sorted(stale_dims), query_dim, user_id,
                 )
             else:
                 logger.debug(
-                    "Skip stale vectors %s for %s", sorted(stale_dims), user_id
+                    "Skip stale vectors {} for {}", sorted(stale_dims), user_id
                 )
         if not kept_candidates:
             # 一条可用向量都没有 = 索引整体过期，退回现算路径。

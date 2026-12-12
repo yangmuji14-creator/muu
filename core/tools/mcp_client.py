@@ -168,6 +168,7 @@ class MCPClient:
         self._request_lock = asyncio.Lock()
         self._pending: dict[int, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
         self._server_capabilities: dict[str, Any] = {}
@@ -258,6 +259,7 @@ class MCPClient:
                 )
 
             self._reader_task = asyncio.create_task(self._read_loop())
+            self._stderr_task = asyncio.create_task(self._stderr_loop())
 
         except FileNotFoundError:
             raise MCPConnectionError(
@@ -340,13 +342,14 @@ class MCPClient:
 
     def _cancel_tasks(self, cancel_reconnect: bool = True) -> None:
         """取消后台任务"""
-        tasks = [self._reader_task, self._heartbeat_task]
+        tasks = [self._reader_task, self._stderr_task, self._heartbeat_task]
         if cancel_reconnect:
             tasks.append(self._reconnect_task)
         for task in tasks:
             if task and not task.done():
                 task.cancel()
         self._reader_task = None
+        self._stderr_task = None
         self._heartbeat_task = None
         if cancel_reconnect:
             self._reconnect_task = None
@@ -492,6 +495,31 @@ class MCPClient:
         return min(self.config.operation_timeout, 30.0)
 
     # ── 读取循环 ──
+
+    async def _stderr_loop(self) -> None:
+        """后台协程：持续排空子进程 stderr，避免 OS 管道缓冲区满导致子进程死锁。"""
+        proc = self._process
+        if not proc or not proc.stderr:
+            return
+        stderr = proc.stderr
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                line = await loop.run_in_executor(None, stderr.readline)
+                if not line:
+                    break
+                text = line.decode(
+                    self.config.encoding,
+                    errors=self.config.encoding_errors,
+                ).rstrip("\r\n")
+                if text:
+                    logger.debug(f"MCP [{self.config.name}] stderr: {text}")
+        except asyncio.CancelledError:
+            pass
+        except (OSError, ValueError):
+            pass
+        except Exception as e:
+            logger.debug(f"MCP [{self.config.name}] stderr loop ended: {e}")
 
     async def _read_loop(self) -> None:
         """后台协程：从 stdout 读取消息帧"""

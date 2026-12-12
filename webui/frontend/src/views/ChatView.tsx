@@ -87,33 +87,105 @@ export function ChatView() {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const pendingTextsRef = useRef<string[]>([]);
+  const activeConvIdRef = useRef<string | null>(activeConversationId);
+  activeConvIdRef.current = activeConversationId;
+  const creatingConversationRef = useRef(false);
+  const skipNextConversationResetRef = useRef<string | null>(null);
+  const historySeqRef = useRef(0);
+  const historyAbortRef = useRef<AbortController | null>(null);
+
+  const clearPendingDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingTextsRef.current = [];
+  }, []);
+
+  const handleStop = useCallback(() => {
+    streamRef.current?.abort();
+    streamRef.current = null;
+    setStreaming(false);
+    setMessages((prev) => {
+      const copy = [...prev];
+      const last = copy[copy.length - 1];
+      if (last?.role === 'assistant' && last.streaming) {
+        copy[copy.length - 1] = {
+          ...last,
+          streaming: false,
+          phaseLabel: '',
+          reasoningDone: true,
+        };
+      }
+      return copy;
+    });
+  }, []);
 
   useEffect(() => {
     listStickers().then(setStickers).catch(() => {});
   }, []);
 
   const loadHistory = useCallback(async (cid: string | null) => {
+    historyAbortRef.current?.abort();
+    const seq = ++historySeqRef.current;
     if (!cid) {
+      historyAbortRef.current = null;
       setMessages([]);
+      setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
     setLoading(true);
     try {
-      const list = await fetchHistory(cid);
+      const list = await fetchHistory(cid, controller.signal);
+      if (seq !== historySeqRef.current || controller.signal.aborted) return;
       setMessages(list);
-    } catch {
+    } catch (err) {
+      if (
+        seq !== historySeqRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       setMessages([]);
     } finally {
-      setLoading(false);
+      if (seq === historySeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    if (
+      activeConversationId &&
+      (creatingConversationRef.current ||
+        skipNextConversationResetRef.current === activeConversationId)
+    ) {
+      if (skipNextConversationResetRef.current === activeConversationId) {
+        skipNextConversationResetRef.current = null;
+      }
+      return;
+    }
+    skipNextConversationResetRef.current = null;
+    clearPendingDebounce();
     streamRef.current?.abort();
     streamRef.current = null;
     setStreaming(false);
     loadHistory(activeConversationId);
-  }, [activeConversationId, loadHistory]);
+  }, [activeConversationId, loadHistory, clearPendingDebounce]);
+
+  useEffect(() => {
+    return () => {
+      clearPendingDebounce();
+      streamRef.current?.abort();
+      streamRef.current = null;
+      historySeqRef.current += 1;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
+    };
+  }, [clearPendingDebounce]);
 
   useEffect(() => {
     if (!activeConversationId) return;
@@ -141,9 +213,17 @@ export function ChatView() {
     ) => {
       let cid = activeConversationId;
       if (!cid) {
-        const created = await startNewConversation();
-        if (!created) return;
-        cid = created.conversation_id;
+        creatingConversationRef.current = true;
+        try {
+          const created = await startNewConversation();
+          if (!created) return;
+          cid = created.conversation_id;
+          if (activeConvIdRef.current !== cid) {
+            skipNextConversationResetRef.current = cid;
+          }
+        } finally {
+          creatingConversationRef.current = false;
+        }
       }
 
       const personaId = activeConversation?.persona_id || companionState?.persona_id || 'girlfriend_001';
@@ -330,9 +410,17 @@ export function ChatView() {
     async (file: File) => {
       let cid = activeConversationId;
       if (!cid) {
-        const created = await startNewConversation();
-        if (!created) return;
-        cid = created.conversation_id;
+        creatingConversationRef.current = true;
+        try {
+          const created = await startNewConversation();
+          if (!created) return;
+          cid = created.conversation_id;
+          if (activeConvIdRef.current !== cid) {
+            skipNextConversationResetRef.current = cid;
+          }
+        } finally {
+          creatingConversationRef.current = false;
+        }
       }
       try {
         const res = await uploadImage(file, { conversation_id: cid });
@@ -436,10 +524,7 @@ export function ChatView() {
               onPickSticker={handlePickSticker}
               stickers={stickers}
               streaming={streaming}
-              onStop={() => {
-                streamRef.current?.abort();
-                setStreaming(false);
-              }}
+              onStop={handleStop}
             />
           </div>
 
@@ -633,10 +718,7 @@ export function ChatView() {
             onPickSticker={handlePickSticker}
             stickers={stickers}
             streaming={streaming}
-            onStop={() => {
-              streamRef.current?.abort();
-              setStreaming(false);
-            }}
+            onStop={handleStop}
           />
         </div>
       </div>

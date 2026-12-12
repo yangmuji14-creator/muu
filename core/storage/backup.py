@@ -29,9 +29,11 @@ class BackupValidationError(ValueError):
 
 def _snapshot_database(source: Path, destination: Path) -> None:
     """Copy a live SQLite database through SQLite's backup API, including WAL data."""
-    source_conn = sqlite3.connect(source)
-    target_conn = sqlite3.connect(destination)
+    source_conn = sqlite3.connect(source, timeout=15.0)
+    target_conn = sqlite3.connect(destination, timeout=15.0)
     try:
+        source_conn.execute("PRAGMA busy_timeout=15000")
+        target_conn.execute("PRAGMA busy_timeout=15000")
         source_conn.backup(target_conn)
     finally:
         # sqlite3 connection context managers commit/rollback but do not close.
@@ -80,48 +82,57 @@ def create_backup(data_dir: Path, config_dir: Path) -> Path:
         "excluded": ["data/credentials", "data/logs", "data/uploads", "*.db-wal", "*.db-shm"],
     }
 
-    with zipfile.ZipFile(backup_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        databases = sorted(data_dir.glob("*.db"))
-        if (data_dir / CONSOLIDATED_DB_NAME).exists():
-            databases = [
-                database for database in databases
-                if database.name not in LEGACY_DB_NAMES
-            ]
-        for database in databases:
-            temp_snapshot = backup_dir / f".{database.name}.snapshot"
-            try:
-                _snapshot_database(database, temp_snapshot)
-                archive.write(temp_snapshot, arcname=f"data/{database.name}")
-                manifest["included"].append(f"data/{database.name}")
-            except sqlite3.DatabaseError:
-                # 一个坏掉的 .db（下载残留、被别的程序写成非 SQLite 格式）不该让
-                # 整次备份永远失败 —— 用户就再也导不出数据了。跳过并记账。
-                manifest["skipped"].append(f"data/{database.name}")
-            finally:
-                temp_snapshot.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(backup_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            databases = sorted(data_dir.glob("*.db"))
+            if (data_dir / CONSOLIDATED_DB_NAME).exists():
+                databases = [
+                    database for database in databases
+                    if database.name not in LEGACY_DB_NAMES
+                ]
+            for database in databases:
+                temp_snapshot = backup_dir / f".{database.name}.snapshot"
+                try:
+                    _snapshot_database(database, temp_snapshot)
+                    archive.write(temp_snapshot, arcname=f"data/{database.name}")
+                    manifest["included"].append(f"data/{database.name}")
+                except sqlite3.OperationalError:
+                    # 锁冲突 / busy / IO 错误不可静默吞进 skipped，避免产出缺库的不完整备份
+                    raise
+                except sqlite3.DatabaseError as exc:
+                    err_msg = str(exc).lower()
+                    if "locked" in err_msg or "busy" in err_msg or database.name == CONSOLIDATED_DB_NAME:
+                        raise
+                    # 非主库的坏文件（下载残留、被别的程序写成非 SQLite 格式）不阻断导出，跳过并记账。
+                    manifest["skipped"].append(f"data/{database.name}")
+                finally:
+                    temp_snapshot.unlink(missing_ok=True)
 
-        for path in (data_dir / "conversations.json",):
-            if path.exists():
-                archive.write(path, arcname=f"data/{path.name}")
-                manifest["included"].append(f"data/{path.name}")
+            for path in (data_dir / "conversations.json", data_dir / "moments.json"):
+                if path.exists():
+                    archive.write(path, arcname=f"data/{path.name}")
+                    manifest["included"].append(f"data/{path.name}")
 
-        for directory_name in ("chat_history", "identities", "life_summaries", "avatars"):
-            directory = data_dir / directory_name
-            if not directory.exists():
-                continue
-            for path in directory.rglob("*"):
-                if path.is_file():
-                    relative = path.relative_to(data_dir).as_posix()
-                    archive.write(path, arcname=f"data/{relative}")
-                    manifest["included"].append(f"data/{relative}")
+            for directory_name in ("chat_history", "identities", "life_summaries", "avatars", "attachments"):
+                directory = data_dir / directory_name
+                if not directory.exists():
+                    continue
+                for path in directory.rglob("*"):
+                    if path.is_file():
+                        relative = path.relative_to(data_dir).as_posix()
+                        archive.write(path, arcname=f"data/{relative}")
+                        manifest["included"].append(f"data/{relative}")
 
-        for filename in ("personas.json", "settings.json", "mcp_servers.json"):
-            path = config_dir / filename
-            if path.exists():
-                archive.write(path, arcname=f"config/{filename}")
-                manifest["included"].append(f"config/{filename}")
+            for filename in ("personas.json", "settings.json", "mcp_servers.json", "tts_providers.json"):
+                path = config_dir / filename
+                if path.exists():
+                    archive.write(path, arcname=f"config/{filename}")
+                    manifest["included"].append(f"config/{filename}")
 
-        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    except BaseException:
+        backup_path.unlink(missing_ok=True)
+        raise
 
     _prune_old_backups(backup_dir, skip=backup_path)
     return backup_path

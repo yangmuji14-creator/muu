@@ -55,6 +55,7 @@ class ChatHandler:
         self._brain = brain
         self._mcp_manager = mcp_manager
         self._vision_manager = vision_manager
+        self._app = None
 
         # 当前人设 ID
         self.current_persona_id = DEFAULT_PERSONA_ID
@@ -82,28 +83,82 @@ class ChatHandler:
         self.pipeline._mcp_manager = mcp_manager
         self.commands = CommandHandler(self)
 
-    def activate_default_model(self):
+    def activate_default_model(self, app=None):
         """Apply a newly configured registry default to live components."""
-        llm = self._registry.get()
+        llm = None
+        if self._registry is not None:
+            available = getattr(self._registry, "available_models", None)
+            if available is None or available:
+                try:
+                    llm = self._registry.get()
+                except (ValueError, KeyError):
+                    llm = None
+
         self.pipeline.set_llm(llm)
+
         if self._vision_manager is not None:
-            self._vision_manager._main_model = llm
+            if hasattr(self._vision_manager, "update_main_model"):
+                self._vision_manager.update_main_model(llm)
+            else:
+                self._vision_manager._main_model = llm
+            if llm is not None and hasattr(self._vision_manager, "set_multimodal_declared"):
+                declared = getattr(llm, "multimodal_declared", None)
+                if declared is not None:
+                    self._vision_manager.set_multimodal_declared(declared)
+
         if self._life_summary is not None and hasattr(self._life_summary, "configure_diary_generation"):
+            existing_mem = getattr(self._life_summary, "_memory_mgr", None)
+            existing_mood = getattr(self._life_summary, "_mood_engine", None)
             self._life_summary.configure_diary_generation(
                 llm=llm,
                 persona_loader=self.persona_loader,
+                memory_mgr=existing_mem if existing_mem is not None else self.memory_mgr,
+                mood_engine=existing_mood if existing_mood is not None else self._mood_manager,
             )
+
         if self._proactive is not None:
-            async def _generate(system_prompt: str, user_prompt: str,
-                                max_tokens: int = 200, temperature: float = 0.95) -> str:
-                response = await llm.chat(
-                    messages=[{"role": "user", "content": user_prompt}],
-                    system_prompt=system_prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                )
-                return response.content
-            self._proactive.set_llm_generator(_generate)
+            if llm is not None:
+                async def _generate(system_prompt: str, user_prompt: str,
+                                    max_tokens: int = 200, temperature: float = 0.95) -> str:
+                    response = await llm.chat(
+                        messages=[{"role": "user", "content": user_prompt}],
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    return response.content
+                self._proactive.set_llm_generator(_generate)
+            else:
+                self._proactive.set_llm_generator(None)
+
+        target_app = app if app is not None else getattr(self, "_app", None)
+        if target_app is not None:
+            poster = getattr(target_app, "moments_poster", None)
+            if poster is not None:
+                if llm is not None and hasattr(llm, "chat"):
+                    async def _poster_generate(system_prompt: str, user_prompt: str,
+                                               max_tokens: int = 400, temperature: float = 0.95) -> str:
+                        resp = await llm.chat(
+                            messages=[{"role": "user", "content": user_prompt}],
+                            system_prompt=system_prompt,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                        )
+                        return getattr(resp, "content", "") or ""
+                    poster._generate_fn = _poster_generate
+                else:
+                    poster._generate_fn = None
+
+            adapter_manager = getattr(target_app, "adapter_manager", None)
+            if adapter_manager is not None:
+                if hasattr(adapter_manager, "list_adapters"):
+                    adapters = adapter_manager.list_adapters()
+                else:
+                    adapters = list(getattr(adapter_manager, "_adapters", {}).values())
+                for adapter in adapters:
+                    if hasattr(adapter, "_main_model"):
+                        adapter._main_model = llm
+
         return llm
 
     # ---- 内部 ----
@@ -165,16 +220,20 @@ class ChatHandler:
         spinner = asyncio.create_task(
             spinner_task(spinner_stop, persona_name)
         )
-
-        reply, rel_level = await self.pipeline.process(
-            user_id, text, self.current_persona_id,
-            on_token=_on_token,
-            **self._scope_kwargs(user_id),
-        )
-
-        if not spinner_stop.is_set():
-            spinner_stop.set()
-        spinner.cancel()
+        try:
+            reply, rel_level = await self.pipeline.process(
+                user_id, text, self.current_persona_id,
+                on_token=_on_token,
+                **self._scope_kwargs(user_id),
+            )
+        finally:
+            if not spinner_stop.is_set():
+                spinner_stop.set()
+            spinner.cancel()
+            try:
+                await spinner
+            except asyncio.CancelledError:
+                pass
         stats.end_level = rel_level
 
         if first_token[0]:
@@ -191,7 +250,12 @@ class ChatHandler:
         """启动聊天循环"""
         persona = self.persona_loader.get(self.current_persona_id)
         persona_name = persona.name if persona else "小雨"
-        debounce_seconds = self.config.get("debounce_seconds", 3)
+        try:
+            raw_debounce = self.config.get("debounce_seconds", 3)
+            debounce_seconds = float(3 if raw_debounce is None else raw_debounce)
+        except (TypeError, ValueError):
+            debounce_seconds = 3.0
+        poll_timeout = debounce_seconds if debounce_seconds > 0 else 1.0
         user_id = "local_user"
 
         if not self._registry.available_models:
@@ -236,10 +300,11 @@ class ChatHandler:
         input_thread.start()
 
         try:
+            loop = asyncio.get_running_loop()
             while True:
                 try:
-                    user_input = await asyncio.get_event_loop().run_in_executor(
-                        None, lambda: input_q.get(timeout=debounce_seconds)
+                    user_input = await loop.run_in_executor(
+                        None, lambda: input_q.get(timeout=poll_timeout)
                     )
                 except (queue.Empty, Exception) as e:
                     if not isinstance(e, queue.Empty):

@@ -26,8 +26,28 @@ from typing import Any
 
 from loguru import logger
 
+from core.security.secrets import (
+    get_secret_manager,
+    protect_config_secret,
+    resolve_config_secret,
+)
+
 # 语音标记：[语音]、[voice]、[语音-happy]、[voice-sad] 等
 _VOICE_RE = re.compile(r"\[(?:语音|voice)(?:-[a-zA-Z\u4e00-\u9fff]+)?\]", re.IGNORECASE)
+
+
+def tts_secret_ref(provider_name: str) -> str:
+    return f"tts/{provider_name.strip()}"
+
+
+def _speech_url(base_url: str) -> str:
+    """Build the OpenAI-compatible audio speech endpoint without duplicating /v1."""
+    base = (base_url or "https://api.openai.com").strip().rstrip("/")
+    if base.endswith("/audio/speech"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/audio/speech"
+    return f"{base}/v1/audio/speech"
 
 
 @dataclass
@@ -99,7 +119,11 @@ class TTSStore:
     """TTS 服务商配置持久化（CONFIG_DIR/tts_providers.json）。"""
 
     def __init__(self, config_dir: str | Path):
-        self.path = Path(config_dir) / "tts_providers.json"
+        self.config_dir = Path(config_dir)
+        self.path = self.config_dir / "tts_providers.json"
+
+    def _secret_manager(self):
+        return get_secret_manager(self.config_dir)
 
     def load_providers(self) -> list[TTSProvider]:
         if not self.path.exists():
@@ -109,19 +133,51 @@ class TTSStore:
         except Exception as e:
             logger.warning(f"load tts providers failed: {e}")
             return []
+        manager = self._secret_manager()
         providers = []
         for item in data.get("providers", []) or []:
+            if not isinstance(item, dict):
+                continue
             try:
-                providers.append(TTSProvider.from_dict(item))
+                resolved = dict(item)
+                resolved["api_key"] = resolve_config_secret(item, manager=manager)
+                providers.append(TTSProvider.from_dict(resolved))
             except Exception as e:
                 logger.warning(f"skip bad tts provider: {e}")
         return providers
 
     def save_providers(self, providers: list[TTSProvider]) -> None:
+        manager = self._secret_manager()
+        existing_refs: dict[str, str] = {}
+        if self.path.exists():
+            try:
+                old_data = json.loads(self.path.read_text(encoding="utf-8"))
+                for item in old_data.get("providers", []) or []:
+                    if isinstance(item, dict) and item.get("name") and item.get("api_key_ref"):
+                        existing_refs[str(item["name"])] = str(item["api_key_ref"])
+            except Exception:
+                pass
+
+        serialized = []
+        kept_names = set()
+        for p in providers:
+            kept_names.add(p.name)
+            entry = p.to_dict()
+            if p.api_key:
+                entry, _protected = protect_config_secret(
+                    entry, tts_secret_ref(p.name), manager=manager
+                )
+            serialized.append(entry)
+
+        # Clean up secret store entries for removed providers (best-effort)
+        for old_name, old_ref in existing_refs.items():
+            if old_name not in kept_names and old_ref:
+                manager.delete(old_ref)
+
         _atomic_write(
             self.path,
             json.dumps(
-                {"providers": [p.to_dict() for p in providers]},
+                {"providers": serialized},
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -159,7 +215,7 @@ class TTSManager:
 
         import httpx
 
-        url = f"{prov.base_url.rstrip('/')}/v1/audio/speech"
+        url = _speech_url(prov.base_url)
         payload = {
             "model": prov.model,
             "input": text,

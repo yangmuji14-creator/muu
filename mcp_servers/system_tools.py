@@ -42,30 +42,60 @@ def rn(args):
     return f"random({lo},{hi})={random.randint(lo, hi)}"
 
 # 文件读取安全白名单
+_PROJECT_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 _SAFE_READ_DIRS = [
-    os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")),
-    os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs")),
+    os.path.realpath(os.path.join(_PROJECT_ROOT, "data")),
+    os.path.realpath(os.path.join(_PROJECT_ROOT, "logs")),
 ]
+_DENIED_DIRS = [
+    os.path.realpath(os.path.join(_PROJECT_ROOT, "data", "credentials")),
+]
+_DENIED_DB_SUFFIXES = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+)
 _ALLOWED_EXTENSIONS = {".txt", ".md", ".json", ".log", ".csv", ".yaml", ".yml", ".cfg", ".ini"}
 _MAX_READ_SIZE = 2000
 
+
+def _is_under_dir(path: str, directory: str) -> bool:
+    try:
+        return os.path.normcase(os.path.commonpath([path, directory])) == os.path.normcase(directory)
+    except ValueError:
+        return False
+
+
 def _is_path_safe(filepath: str) -> bool:
-    """检查路径是否在安全目录内、扩展名合法、无路径遍历"""
+    """检查路径是否在安全目录内、扩展名合法、无路径遍历，且不访问凭证或数据库文件"""
     try:
         norm = os.path.realpath(filepath)
     except Exception:
         return False
+    # 显式拒绝 SQLite 数据库及其 WAL/SHM 文件
+    lower_name = os.path.basename(norm).lower()
+    if any(lower_name.endswith(suffix) for suffix in _DENIED_DB_SUFFIXES):
+        return False
+    # 显式拒绝 data/credentials/ 目录（含测试自定义 data 目录下的 credentials 子目录）
+    denied_dirs = list(_DENIED_DIRS)
+    for safe_dir in _SAFE_READ_DIRS:
+        if os.path.basename(os.path.normpath(safe_dir)).lower() == "data":
+            denied_dirs.append(os.path.realpath(os.path.join(safe_dir, "credentials")))
+    for denied_dir in denied_dirs:
+        if _is_under_dir(norm, denied_dir):
+            return False
     # 扩展名白名单
     ext = os.path.splitext(norm)[1].lower()
     if ext not in _ALLOWED_EXTENSIONS:
         return False
     # 路径遍历检测：规范化后必须在安全目录内
     for safe_dir in _SAFE_READ_DIRS:
-        try:
-            if os.path.commonpath([norm, safe_dir]) == safe_dir:
-                return True
-        except ValueError:
-            continue
+        if _is_under_dir(norm, safe_dir):
+            return True
     return False
 
 def rf(args):

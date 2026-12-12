@@ -6,7 +6,11 @@ TTS 生成/合成逻辑在 webui.tts；这里只管缓存目录与 HTTP Range �
 
 from __future__ import annotations
 
+import re
+import uuid
 from pathlib import Path
+
+from loguru import logger
 
 from core.config import CONFIG_DIR, DATA_DIR
 from webui.tts import TTSManager, TTSStore
@@ -26,6 +30,22 @@ def _tts_cache_dir() -> Path:
     p = TTS_AUDIO_DIR
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+async def _synthesize_for_chat(persona_id: str, text: str) -> str | None:
+    """人设 + 语音服务商可用时合成语音，返回可访问的 /api/audio/... 相对 URL。
+
+    失败 / 未配置服务商时返回 None（前端回退为纯文字）。"""
+    try:
+        data = await _tts_manager().synthesize(text)
+    except Exception as e:
+        logger.warning(f"chat TTS synthesis skipped: {e}")
+        return None
+    safe_pid = re.sub(r"[^A-Za-z0-9_-]", "_", (persona_id or "default").strip()) or "default"
+    fname = f"{safe_pid}_{uuid.uuid4().hex}.mp3"
+    path = _tts_cache_dir() / fname
+    path.write_bytes(data)
+    return f"/api/audio/{safe_pid}/{fname}"
 
 
 def _serve_audio_bytes(request, data: bytes, content_type: str = "audio/mpeg"):

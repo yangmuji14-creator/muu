@@ -59,6 +59,22 @@ def _user_id_from_binding(binding) -> str:
     return build_web_uid(binding.persona_id)
 
 
+def _storage_user_id_from_binding(binding) -> str:
+    """推导 binding 对应的实际存储 user_id（兼容 T13 legacy web:default -> web_user）。"""
+    if (
+        binding.platform == "web"
+        and binding.account_id == ""
+        and binding.contact_id == "default"
+    ):
+        return WEB_USER_ID
+    return _user_id_from_binding(binding)
+
+
+def _effective_scope(scope_id: str | None, user_id: str) -> str:
+    """Return a non-empty scope key for per-scope locking, dedup, and pending state."""
+    return scope_id or user_id
+
+
 def _resolve_user_id_from_conversation(
     conversation_id: str | None,
     app_components,
@@ -94,12 +110,7 @@ def _resolve_user_id_from_conversation(
     # user_id 必须用 "web_user"（走 T5 legacy 路径加载 web_user.json），而非
     # build_web_uid(persona_id)（那会指向 data/chat_history/web/{persona_id}.json，
     # legacy 历史不在那里）。此分支仅匹配 T13 migrate_legacy_web_user 创建的 binding。
-    if (binding.platform == "web"
-            and binding.account_id == ""
-            and binding.contact_id == "default"):
-        return WEB_USER_ID, conversation_id, binding.persona_id
-
-    return _user_id_from_binding(binding), conversation_id, binding.persona_id
+    return _storage_user_id_from_binding(binding), conversation_id, binding.persona_id
 
 
 def _memory_scope_from_conversation(

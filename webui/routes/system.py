@@ -21,6 +21,8 @@ from aiohttp import web
 
 from webui.routes.common import *  # noqa: F401,F403
 
+MAX_BACKUP_UPLOAD_SIZE = 512 * 1024 * 1024
+
 
 def register(routes, app_components):
 
@@ -141,30 +143,34 @@ def register(routes, app_components):
     @routes.post("/api/backup/inspect")
     async def inspect_uploaded_backup(request):
         """Validate a selected backup before offering an offline restore."""
+        temp_path = None
         try:
             reader = await request.multipart()
             part = await reader.next()
             if part is None or part.name != "backup":
                 return web.json_response({"error": "backup file required"}, status=400)
+            too_large = False
             with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temp:
                 temp_path = Path(temp.name)
                 size = 0
                 while chunk := await part.read_chunk():
                     size += len(chunk)
-                    if size > 512 * 1024 * 1024:
-                        temp_path.unlink(missing_ok=True)
-                        return web.json_response({"error": "backup too large"}, status=413)
+                    if size > MAX_BACKUP_UPLOAD_SIZE:
+                        too_large = True
+                        break
                     temp.write(chunk)
-            try:
-                manifest = inspect_backup(temp_path)
-                return web.json_response({"ok": True, "manifest": manifest})
-            finally:
-                temp_path.unlink(missing_ok=True)
+            if too_large:
+                return web.json_response({"error": "backup too large"}, status=413)
+            manifest = inspect_backup(temp_path)
+            return web.json_response({"ok": True, "manifest": manifest})
         except BackupValidationError as e:
             return web.json_response({"error": str(e)}, status=400)
         except Exception as e:
             logger.error(f"WebUI backup inspection failed: {e}")
             return web.json_response({"error": "backup inspection failed"}, status=500)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     @routes.get("/api/restore/status")
     async def get_restore_status(_request):
@@ -180,14 +186,18 @@ def register(routes, app_components):
             part = await reader.next()
             if part is None or part.name != "backup":
                 return web.json_response({"error": "backup file required"}, status=400)
+            too_large = False
             with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temp:
                 temp_path = Path(temp.name)
                 size = 0
                 while chunk := await part.read_chunk():
                     size += len(chunk)
-                    if size > 512 * 1024 * 1024:
-                        return web.json_response({"error": "backup too large"}, status=413)
+                    if size > MAX_BACKUP_UPLOAD_SIZE:
+                        too_large = True
+                        break
                     temp.write(chunk)
+            if too_large:
+                return web.json_response({"error": "backup too large"}, status=413)
             queued = schedule_restore(temp_path, DATA_DIR)
             return web.json_response({
                 "ok": True,

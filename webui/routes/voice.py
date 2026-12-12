@@ -18,6 +18,7 @@ from loguru import logger  # noqa: F401
 from aiohttp import web
 
 from webui.routes.common import *  # noqa: F401,F403
+from webui.routes.tts_store import _synthesize_for_chat  # noqa: F401
 
 
 def register(routes, app_components):
@@ -117,21 +118,7 @@ def register(routes, app_components):
             return web.json_response({"ok": False, "error": str(e)}, status=400)
         return _serve_audio_bytes(request, data)
 
-    # ---- TTS 语音合成缓存（供聊天回复 voice 渲染）----
-
-    async def _synthesize_for_chat(persona_id: str, text: str) -> str | None:
-        """真人设 + 语音服务商可用时合成语音，返回可访问的 /api/audio/... 相对 URL。
-
-        失败 / 未配置服务商时返回 None（前端回退为纯文字）。"""
-        try:
-            data = await _tts_manager().synthesize(text)
-        except Exception as e:
-            logger.warning(f"chat TTS synthesis skipped: {e}")
-            return None
-        fname = f"{persona_id}_{uuid.uuid4().hex}.mp3"
-        path = _tts_cache_dir() / fname
-        path.write_bytes(data)
-        return f"/api/audio/{persona_id}/{fname}"
+    # ---- TTS 语音合成缓存（供聊天回复 voice 渲染；实现在 tts_store.py）----
 
     @routes.get("/api/audio/{persona_id}/{fname}")
     async def get_audio_file(request):

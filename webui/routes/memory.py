@@ -95,7 +95,8 @@ def register(routes, app_components):
         if memory_mgr is None:
             return web.json_response({"error": "memory subsystem unavailable"}, status=503)
         try:
-            return web.json_response(memory_mgr.embedding_status())
+            status = await asyncio.to_thread(memory_mgr.embedding_status)
+            return web.json_response(status)
         except Exception as e:
             logger.error(f"WebUI memory status error: {e}")
             return web.json_response({"error": str(e)}, status=500)
@@ -124,7 +125,9 @@ def register(routes, app_components):
                     {"error": f"conversation not found: {e}"}, status=404
                 )
             try:
-                results = memory_mgr.semantic_search(user_id, query, top_k=top_k)
+                results = await asyncio.to_thread(
+                    memory_mgr.semantic_search, user_id, query, top_k=top_k,
+                )
             except Exception as e:
                 logger.error(f"WebUI semantic search error: {e}")
                 return web.json_response({"error": str(e)}, status=500)
@@ -168,7 +171,9 @@ def register(routes, app_components):
                     return web.json_response(
                         {"error": f"conversation not found: {e}"}, status=404
                     )
-            result = memory_mgr.reindex_all(user_id=user_id, force=force)
+            result = await asyncio.to_thread(
+                memory_mgr.reindex_all, user_id=user_id, force=force,
+            )
             return web.json_response({"ok": True, **result})
         except Exception as e:
             logger.error(f"WebUI memory reindex error: {e}")

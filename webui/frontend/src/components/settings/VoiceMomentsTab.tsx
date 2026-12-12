@@ -9,7 +9,7 @@ export function VoiceMomentsTab() {
 
   const [voiceList, setVoiceList] = useState<VoiceProviderItem[]>([]);
   const [addingVoice, setAddingVoice] = useState(false);
-  const [vf, setVf] = useState({ name: '', provider: 'openai', base_url: '', api_key: '', voice: '', model: '' });
+  const [vf, setVf] = useState({ name: '', type: 'openai', base_url: '', api_key: '', voice: '', model: '' });
 
   const [autoCfg, setAutoCfg] = useState({
     enabled: false,
@@ -41,7 +41,7 @@ export function VoiceMomentsTab() {
     const r = await voiceApi.add({ ...vf, enabled: true });
     if (r.ok) {
       setAddingVoice(false);
-      setVf({ name: '', provider: 'openai', base_url: '', api_key: '', voice: '', model: '' });
+      setVf({ name: '', type: 'openai', base_url: '', api_key: '', voice: '', model: '' });
       await load();
       notify('语音服务商已添加', 'success');
     } else {
@@ -135,7 +135,7 @@ export function VoiceMomentsTab() {
                 <div>
                   <div className="font-semibold text-[var(--c-text)]">{v.name}</div>
                   <div className="text-[12px] text-[var(--c-text-2)]">
-                    {v.provider} {v.voice ? `· ${v.voice}` : ''}
+                    {v.type || v.provider || 'openai'} {v.voice ? `· ${v.voice}` : ''}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

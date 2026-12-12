@@ -88,9 +88,14 @@ export async function deleteConversation(id: string) {
   return r.data;
 }
 
-export async function fetchHistory(conversationId: string): Promise<ChatMessage[]> {
+export async function fetchHistory(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<ChatMessage[]> {
   const q = new URLSearchParams({ conversation_id: conversationId });
-  const r = await apiGet<{ messages: ChatMessage[] }>(`/api/history?${q.toString()}`);
+  const r = await apiRequest<{ messages: ChatMessage[] }>(`/api/history?${q.toString()}`, {
+    signal,
+  });
   if (!r.ok) throw new Error(r.error || '加载历史记录失败');
   return Array.isArray(r.data?.messages) ? r.data.messages : [];
 }
@@ -164,8 +169,6 @@ export interface ChatStreamOptions {
   onError?: (data: { error: string }) => void;
   signal?: AbortSignal;
 }
-
-const decoder = new TextDecoder();
 
 export function chatStream(opts: ChatStreamOptions): { signal: AbortSignal; abort: () => void } {
   const controller = new AbortController();
@@ -272,6 +275,7 @@ export function chatStream(opts: ChatStreamOptions): { signal: AbortSignal; abor
     }
 
     const reader = res.body.getReader();
+    const decoder = new TextDecoder();
     let buffer = '';
     try {
       for (;;) {

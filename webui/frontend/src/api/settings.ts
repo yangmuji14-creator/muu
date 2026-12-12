@@ -57,7 +57,15 @@ export interface SchemaField {
 
 export const modelApi = {
   get: () => apiGet<ModelResponse>('/api/model'),
-  set: (model: string) => apiPost<{ ok: boolean; current: string }>('/api/model', { model }),
+  set: (model: string) =>
+    apiPost<{
+      ok: boolean;
+      current: string;
+      message?: string;
+      hot_switched?: boolean;
+      requires_restart?: boolean;
+      restart_required?: boolean;
+    }>('/api/model', { model }),
   addProvider: (body: {
     key: string;
     provider: string;
@@ -69,7 +77,13 @@ export const modelApi = {
     max_tokens?: number;
     presence_penalty?: number;
     frequency_penalty?: number;
-  }) => apiPost<{ ok: boolean; key: string; restart_required?: boolean }>('/api/model/provider', body),
+  }) =>
+    apiPost<{
+      ok: boolean;
+      key: string;
+      restart_required?: boolean;
+      requires_restart?: boolean;
+    }>('/api/model/provider', body),
   remove: (key: string) => apiDelete<{ ok: boolean }>(`/api/model/${encodeURIComponent(key)}`),
   discover: (base_url: string, api_key: string) =>
     apiPost<{ ok: boolean; models?: string[]; message?: string }>('/api/model/discover', {
@@ -103,8 +117,8 @@ export const bootstrapApi = {
       default_model: string | null;
     }>('/api/bootstrap/status'),
   providers: () => apiGet<{ providers: BootstrapProvider[] }>('/api/bootstrap/providers'),
-  test: (body: { provider: string; base_url: string; api_key: string; model_name: string }) =>
-    apiPost<{ ok: boolean; message?: string }>('/api/bootstrap/test', body),
+  test: (body: { provider?: string; base_url: string; api_key: string; model_name: string }) =>
+    apiPost<{ ok: boolean; message?: string; latency_ms?: number }>('/api/bootstrap/test', body),
 };
 
 export const visionApi = {
@@ -133,6 +147,7 @@ export const settingsApi = {
 
 export interface VoiceProviderItem {
   name: string;
+  type?: string;
   provider?: string;
   base_url?: string;
   voice?: string;

@@ -16,6 +16,7 @@ import json
 import math
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -122,7 +123,7 @@ class PersonalityEngine:
 
     def _init_db(self):
         from core.storage.db import open_db
-        with open_db(self._db_path) as conn:
+        with closing(open_db(self._db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS personalities (
                     user_id TEXT PRIMARY KEY,

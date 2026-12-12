@@ -4,6 +4,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import {
@@ -130,6 +131,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+  const confirmResolveRef = useRef<((ok: boolean) => void) | null>(null);
 
   const notify = useCallback((text: string, type: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now();
@@ -145,6 +147,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       opts?: { title?: string; confirmText?: string; danger?: boolean },
     ) => {
       return new Promise<boolean>((resolve) => {
+        if (confirmResolveRef.current) {
+          confirmResolveRef.current(false);
+        }
+        confirmResolveRef.current = resolve;
         setConfirmRequest({
           title: opts?.title || '请确认',
           message,
@@ -159,13 +165,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const resolveConfirm = useCallback(
     (ok: boolean) => {
+      const resolver = confirmResolveRef.current;
+      confirmResolveRef.current = null;
+      resolver?.(ok);
       setConfirmRequest((curr) => {
-        curr?.resolve(ok);
+        if (curr && curr.resolve !== resolver) {
+          curr.resolve(ok);
+        }
         return null;
       });
     },
     [],
   );
+
+  useEffect(() => {
+    return () => {
+      confirmResolveRef.current?.(false);
+      confirmResolveRef.current = null;
+    };
+  }, []);
 
   const navigate = useCallback((tab: NavTab) => {
     setRoute(tab);

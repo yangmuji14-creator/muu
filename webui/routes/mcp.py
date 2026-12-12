@@ -46,7 +46,12 @@ def register(routes, app_components):
 
     @routes.post("/api/mcp/servers")
     async def add_mcp_server(request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求格式不正确"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "请求格式不正确"}, status=400)
         name = str(body.get("name") or "").strip()
         command = str(body.get("command") or "").strip()
         if not name:
@@ -66,7 +71,12 @@ def register(routes, app_components):
     @routes.put("/api/mcp/servers/{name}")
     async def update_mcp_server(request):
         name = request.match_info["name"]
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求格式不正确"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "请求格式不正确"}, status=400)
         servers = _load_mcp_servers()
         idx = next((i for i, s in enumerate(servers) if s.get("name") == name), None)
         if idx is None:
@@ -81,10 +91,17 @@ def register(routes, app_components):
     async def delete_mcp_server(request):
         name = request.match_info["name"]
         servers = _load_mcp_servers()
-        nxt = [s for s in servers if s.get("name") != name]
-        if len(nxt) == len(servers):
+        removed = next((s for s in servers if s.get("name") == name), None)
+        if removed is None:
             return web.json_response({"error": "server not found"}, status=404)
+        nxt = [s for s in servers if s.get("name") != name]
         _save_mcp_servers(nxt)
+        mcp = getattr(app_components, "mcp_manager", None)
+        if mcp is not None and hasattr(mcp, "disconnect_server"):
+            try:
+                await mcp.disconnect_server(removed)
+            except Exception as exc:
+                logger.warning(f"MCP disconnect on delete {name} failed: {exc}")
         return web.json_response({"ok": True})
 
     @routes.post("/api/mcp/connect")

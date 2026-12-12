@@ -13,9 +13,8 @@
   `analyze()` 就靠 `"_old_emotion" in enriched` 走旧格式分支。
 - `EmotionTrajectory.get_trend()` 需要 **≥3 条**才返回真实趋势；2 条返回
   `"insufficient"`，而 ≥5 条时才只看最近 5 条。
-- `LLMEmotionAnalyzer` 连续失败 `_max_failures = 3` 次后置 `_degraded = True`，
-  但**降级只是标记位，下一次仍然会试 LLM**（代码注释：「即使降级也试一次 ——
-  用于恢复」）。`_degraded` 目前没有任何读取方，属观测字段。
+- `LLMEmotionAnalyzer` 连续失败 `_max_failures = 3` 次后置 `_degraded = True`
+  并进入冷却窗口，冷却期内跳过 LLM 直接走关键词分析，冷却期满后再探测恢复。
 - `analyze("")` 不调 LLM，直接返回 NEUTRAL 且**仍会写进轨迹**。
 """
 
@@ -477,15 +476,19 @@ class TestAnalyze:
             await analyzer.analyze("嗯")
         assert analyzer._degraded is True
 
-    async def test_degraded_still_tries_llm(self) -> None:
-        """降级只是标记位，下一次仍会试 —— 为了能自动恢复。"""
+    async def test_degraded_skips_llm_during_cooldown_and_probes_after(self) -> None:
+        """降级冷却期内跳过 LLM，冷却期满后再放行一次探测。"""
         llm = FakeLLM("", error=RuntimeError("boom"))
-        analyzer = LLMEmotionAnalyzer(llm)
+        analyzer = LLMEmotionAnalyzer(llm, degraded_cooldown=60.0)
         for _ in range(3):
             await analyzer.analyze("嗯")
         before = len(llm.calls)
         await analyzer.analyze("嗯")
-        assert len(llm.calls) > before
+        assert len(llm.calls) == before
+        # 冷却期满后再探测一次
+        analyzer._degraded_until = 0.0
+        await analyzer.analyze("嗯")
+        assert len(llm.calls) == before + 1
 
     async def test_success_after_failures_clears_degraded(self) -> None:
         class Flaky:
@@ -498,9 +501,13 @@ class TestAnalyze:
                     raise RuntimeError("boom")
                 return LLMResponse(content=ENRICHED_JSON, model="fake")
 
-        analyzer = LLMEmotionAnalyzer(Flaky())
-        for _ in range(4):
+        analyzer = LLMEmotionAnalyzer(Flaky(), degraded_cooldown=60.0)
+        for _ in range(3):
             await analyzer.analyze("嗯")
+        assert analyzer._degraded is True
+        # 冷却期满后探测成功，清除降级标记
+        analyzer._degraded_until = 0.0
+        await analyzer.analyze("嗯")
         assert analyzer._degraded is False
 
     async def test_invalid_json_response_falls_back(self) -> None:

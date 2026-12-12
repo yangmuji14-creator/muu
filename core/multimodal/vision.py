@@ -182,9 +182,17 @@ class VisionManager:
             self.image_chain,
         )
 
-    def update_main_model(self, main_model: Any) -> None:
+    def update_main_model(
+        self, main_model: Any, multimodal_declared: str | None = None,
+    ) -> None:
         """Refresh the active main model after a live registry reload."""
         self._main_model = main_model
+        if multimodal_declared is not None:
+            self.set_multimodal_declared(multimodal_declared)
+        elif main_model is not None and hasattr(main_model, "multimodal_declared"):
+            declared = getattr(main_model, "multimodal_declared", None)
+            if declared is not None:
+                self._multimodal_declared = str(declared or "auto").strip().lower() or "auto"
 
     # ── 路由 ──
 
@@ -257,12 +265,12 @@ class VisionManager:
             AsyncOpenAI = None
 
         if AsyncOpenAI is not None:
-            client = AsyncOpenAI(api_key=actual_key, base_url=actual_base)
-            response = await client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                max_tokens=2000,
-            )
+            async with AsyncOpenAI(api_key=actual_key, base_url=actual_base) as client:
+                response = await client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    max_tokens=2000,
+                )
             return response.choices[0].message.content
 
         # 旧版本 openai 库降级：litellm openai/ 前缀（同样保留图片内容块）

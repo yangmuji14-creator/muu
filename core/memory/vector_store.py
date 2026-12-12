@@ -10,6 +10,7 @@ embedding 以 numpy float32 数组的二进制形式存入 SQLite，
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -39,7 +40,7 @@ class VectorStore:
     def _init_db(self):
         """建表（线程安全）"""
         from core.storage.db import open_db
-        with open_db(self._db_path) as conn:
+        with closing(open_db(self._db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory_vectors (
                     user_id    TEXT NOT NULL,

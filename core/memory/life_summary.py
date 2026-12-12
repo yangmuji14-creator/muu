@@ -23,6 +23,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +37,7 @@ from core.utils import atomic_write_json, parse_json_response, safe_user_filenam
 # 日记回灌 prompt 时的节选长度（字符）。实测三条日记 60–196 字，
 # 120 字足够带出一个具体场景，又不会把 300 token 的运行时预算撑爆。
 DIARY_PROMPT_SNIPPET_CHARS = 120
+_UNSET = object()
 
 
 def _coerce_str_list(value) -> list[str]:
@@ -275,7 +277,7 @@ class LifeSummaryStorage:
 
     def _init_db(self):
         from core.storage.db import open_db
-        with open_db(self._db_path) as conn:
+        with closing(open_db(self._db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS life_summaries (
                     id                TEXT PRIMARY KEY,
@@ -400,11 +402,21 @@ class LifeSummaryEngine:
         self._storage = self._sqlite_storage
         self._llm = None
         self._persona_loader = None
+        self._memory_mgr = None
+        self._mood_engine = None
         self._diary_locks: dict[str, asyncio.Lock] = {}
 
-    def configure_diary_generation(self, *, llm=None, persona_loader=None,
-                                   memory_mgr=None, mood_engine=None) -> None:
+    def configure_diary_generation(
+        self,
+        *,
+        llm=_UNSET,
+        persona_loader=_UNSET,
+        memory_mgr=_UNSET,
+        mood_engine=_UNSET,
+    ) -> None:
         """Inject optional runtime dependencies for first-person diary writing.
+
+        未显式传入的参数保留已有绑定，避免热重载模型时把 memory_mgr / mood_engine 清空。
 
         ``memory_mgr``（可选）：日记生成成功后从日记里提取 1~3 条
         ``subject="self"`` 的记忆 —— 她此前没有任何「关于她自己」的记忆
@@ -412,10 +424,14 @@ class LifeSummaryEngine:
         ``mood_engine``（可选）：写日记时附上她此刻的心情与精力，让日记
         以「她的一天」为主线，而不是对话内容的复述。
         """
-        self._llm = llm
-        self._persona_loader = persona_loader
-        self._memory_mgr = memory_mgr
-        self._mood_engine = mood_engine
+        if llm is not _UNSET:
+            self._llm = llm
+        if persona_loader is not _UNSET:
+            self._persona_loader = persona_loader
+        if memory_mgr is not _UNSET:
+            self._memory_mgr = memory_mgr
+        if mood_engine is not _UNSET:
+            self._mood_engine = mood_engine
 
     @staticmethod
     def _mood_hints(mood) -> list[str]:
@@ -580,8 +596,10 @@ class LifeSummaryEngine:
             if not self.should_generate(user_id, conversation_count, persona_id):
                 return self._sqlite_storage.load_latest(user_id, persona_id)
 
+            # 不提前落盘：必须等日记生成（含 LLM 调用）完成后再一次性持久化，
+            # 防止失败/取消时在 SQLite 中留下半成品 periodic 摘要并消耗 50 轮冷却。
             summary = self.generate_from_memories(
-                user_id, conversation_count, memories,
+                user_id, conversation_count, memories, persist=False,
             )
             summary.persona_id = persona_id
             persona = (
@@ -839,8 +857,14 @@ class LifeSummaryEngine:
         parts.append("这些看起来也许只是小事，可我还是想替我们好好记住。")
         return cls._clean_diary("\n\n".join(parts), name)
 
-    def generate_from_memories(self, user_id: str, conversation_count: int,
-                               recent_memories: list[str]) -> LifeSummary:
+    def generate_from_memories(
+        self,
+        user_id: str,
+        conversation_count: int,
+        recent_memories: list[str],
+        *,
+        persist: bool = True,
+    ) -> LifeSummary:
         """基于记忆内容生成摘要（旧 API，关键词规则版）"""
         summary = LifeSummary(
             id=f"ls_{user_id[:4]}_{datetime.now().strftime('%Y%m%d%H%M%S')}",
@@ -904,8 +928,9 @@ class LifeSummaryEngine:
             parts.append(f"关键事件：{'、'.join(summary.key_events[-3:])}")
 
         summary.summary_text = "；".join(parts) if parts else "暂无足够信息生成摘要"
-        self._sqlite_storage.save(summary)
-        logger.info(f"LifeSummary generated for {user_id} ({conversation_count} rounds)")
+        if persist:
+            self._sqlite_storage.save(summary)
+            logger.info(f"LifeSummary generated for {user_id} ({conversation_count} rounds)")
         return summary
 
     def get_latest(self, user_id: str, persona_id: str = "") -> LifeSummary | None:

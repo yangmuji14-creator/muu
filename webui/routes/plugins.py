@@ -19,6 +19,8 @@ from aiohttp import web
 
 from webui.routes.common import *  # noqa: F401,F403
 
+MAX_STICKER_IMPORT_SIZE = 50 * 1024 * 1024  # 50MB
+
 
 def register(routes, app_components):
     # 由 _make_app 统一创建并挂到 app_components 上（见 server.py）
@@ -86,7 +88,10 @@ def register(routes, app_components):
 
     @routes.post("/api/stickers/import")
     async def import_stickers(request):
-        reader = await request.multipart()
+        try:
+            reader = await request.multipart()
+        except (AssertionError, ValueError):
+            return web.json_response({"error": "invalid multipart request"}, status=400)
         upload = None
         pack = ""
         temp_path = DATA_DIR / f"tmp-sticker-import-{uuid.uuid4().hex}.zip"
@@ -96,14 +101,25 @@ def register(routes, app_components):
                     pack = (await part.text()).strip()
                 elif part.name in {"file", "stickers"}:
                     temp_path.parent.mkdir(parents=True, exist_ok=True)
+                    size = 0
+                    too_large = False
                     with temp_path.open("wb") as output:
                         while chunk := await part.read_chunk():
+                            size += len(chunk)
+                            if size > MAX_STICKER_IMPORT_SIZE:
+                                too_large = True
+                                break
                             output.write(chunk)
+                    if too_large:
+                        return web.json_response(
+                            {"error": "sticker archive too large (max 50MB)"},
+                            status=413,
+                        )
                     upload = temp_path
             if not upload or not pack:
                 return web.json_response({"error": "pack and file are required"}, status=400)
             return web.json_response({"ok": True, **sticker_service.import_zip(upload, pack)})
-        except (ValueError, zipfile.BadZipFile) as exc:
+        except (AssertionError, ValueError, zipfile.BadZipFile) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         finally:
             temp_path.unlink(missing_ok=True)

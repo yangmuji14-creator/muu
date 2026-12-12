@@ -21,7 +21,16 @@ from aiohttp import web
 
 from webui.routes.common import *  # noqa: F401,F403
 from webui.routes.common import _scope_registry
+from webui.routes.state_scope import _effective_scope
+from webui.routes.tts_store import _synthesize_for_chat
 from core.multimodal.vision import VisionManager
+
+_IMAGE_EXT_BY_CONTENT_TYPE = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 
 
 def _vision_failed(vision_result: str) -> bool:
@@ -66,10 +75,11 @@ def _message_blocks(m: dict) -> list[dict]:
 
 
 def register(routes, app_components):
+    sticker_service = getattr(app_components, "sticker_service", None)
     # ---- PawzoChat/微信式图片聚合（2026-10-17）----
     # 图片先到 → 立即上屏并开始后台视觉识别；文字后到 → /api/chat 认领合并；
     # 8 秒内没有文字 → 看门任务自动按"只发图"处理。
-    pending_images = {}  # scope_id -> {url, desc_task, ts, user_id, persona_id, history_uid, scope_id}
+    pending_images = {}  # effective_scope -> {url, desc_task, ts, user_id, persona_id, history_uid, scope_id, effective_scope}
 
     def _patch_desc_later(entry) -> None:
         """后台等描述完成并回填历史（直连路径用：回复不等描述）。"""
@@ -117,6 +127,10 @@ def register(routes, app_components):
         url = entry["url"]
         persona_id = entry["persona_id"]
         scope_key = entry.get("scope_id") or ""
+        lock_scope = _effective_scope(
+            entry.get("effective_scope") or scope_key,
+            entry.get("user_id") or "",
+        )
         pipeline = app_components.handler.pipeline
         try:
             parameters = inspect.signature(pipeline.process).parameters
@@ -129,7 +143,7 @@ def register(routes, app_components):
         async def _run_locked(fn):
             """在会话锁内执行一段写入（空 scope 直接执行）。"""
             return await _scope_registry(app_components).submit(
-                scope_key, uuid.uuid4().hex, fn, dedup=False,
+                lock_scope, uuid.uuid4().hex, fn, dedup=False,
             )
 
         # ---- 原生直连（PawzoChat 式）：语言模型勾了「多模态」→ 图片本体
@@ -235,18 +249,24 @@ def register(routes, app_components):
         """删除最后一对消息（user+assistant），用于前端"重新生成"场景。"""
         try:
             conversation_id = request.query.get("conversation_id")
-            resolved_user, _conv, _pid = _resolve_user_id_from_conversation(
-                conversation_id, app_components,
-                # legacy (no-conversation) regen operates on the same persona
-                # scope that legacy chat writes to, not WEB_USER_ID.
-                fallback_persona_id=(
-                    request.query.get("persona_id") or DEFAULT_PERSONA_ID
-                ),
-            )
+            try:
+                resolved_user, _conv, _pid = _resolve_user_id_from_conversation(
+                    conversation_id, app_components,
+                    # legacy (no-conversation) regen operates on the same persona
+                    # scope that legacy chat writes to, not WEB_USER_ID.
+                    fallback_persona_id=(
+                        request.query.get("persona_id") or DEFAULT_PERSONA_ID
+                    ),
+                )
+            except _ConversationNotFound as e:
+                return web.json_response(
+                    {"error": f"conversation not found: {e}"}, status=404
+                )
             scope_id = _memory_scope_from_conversation(
                 _conv, app_components, resolved_user, _pid,
             )
-            user_id = scope_id or resolved_user
+            effective_scope = _effective_scope(scope_id, resolved_user)
+            user_id = effective_scope
             # S6.1: identity is authoritative — reject a query user_id mismatch.
             forged = _guard_client_identity(
                 request.query.get("user_id"), user_id, where="/api/history/last",
@@ -256,7 +276,7 @@ def register(routes, app_components):
             # S6.2: /regen must take the same scope lock as a normal message so
             # it can never interleave with an in-flight generation.
             registry = _scope_registry(app_components)
-            async with registry.run_exclusive(scope_id):
+            async with registry.run_exclusive(effective_scope):
                 app_components.chat_history.delete_last_messages(user_id)
                 remaining = app_components.chat_history.get_messages(user_id)
             return web.json_response({"ok": True, "remaining": len(remaining)})
@@ -360,6 +380,7 @@ def register(routes, app_components):
         scope_id = _memory_scope_from_conversation(
             _conv, app_components, user_id, persona_id,
         )
+        effective_scope = _effective_scope(scope_id, user_id)
         # S6.1: identity is authoritative. A browser-supplied user_id may not
         # override the conversation-bound identity; reject any mismatch.
         forged = _guard_client_identity(body.get("user_id"), user_id, where="/api/chat")
@@ -368,6 +389,8 @@ def register(routes, app_components):
         sticker_meta = None
         raw_sticker = body.get("sticker")
         if isinstance(raw_sticker, dict):
+            if sticker_service is None:
+                return web.json_response({"error": "invalid sticker"}, status=400)
             try:
                 sticker_service.resolve(
                     str(raw_sticker.get("pack", "")),
@@ -433,7 +456,7 @@ def register(routes, app_components):
             if scope_id and "scope_id" in parameters:
                 kwargs["scope_id"] = scope_id
             # 图片聚合：本 scope 有未处理的上传图片 → 认领，图+文一轮处理。
-            entry = pending_images.pop(scope_id, None)
+            entry = pending_images.pop(effective_scope, None)
             if entry is not None:
                 vision = getattr(app_components, "vision_manager", None)
                 if vision is not None and vision.main_is_multimodal:
@@ -490,8 +513,8 @@ def register(routes, app_components):
                 # re-invokes the model. A cancellation while waiting leaves the
                 # lock cleanly and a disconnected client never blocks forever.
                 return await registry.submit(
-                    scope_id, request_id or uuid.uuid4().hex,
-                    _generate, dedup=dedup and bool(scope_id),
+                    effective_scope, request_id or uuid.uuid4().hex,
+                    _generate, dedup=dedup and bool(effective_scope),
                 )
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, None)
@@ -544,115 +567,139 @@ def register(routes, app_components):
     @routes.post("/api/upload/image")
     async def upload_image(request):
         vision = getattr(app_components, "vision_manager", None)
-        pipeline = app_components.handler.pipeline
         # 图片存到 attachments/web（静态可访问），历史消息带 /attachments URL；
         # 2026-10-17 之前是存 uploads 且识别完即删，导致 Web 端永远看不到图。
         ATTACH_WEB_DIR = DATA_DIR / "attachments" / "web"
 
-        reader = await request.multipart()
-        image_path = None
+        try:
+            reader = await request.multipart()
+        except (AssertionError, ValueError):
+            return web.json_response({"error": "invalid multipart request"}, status=400)
+
+        image_path: Path | None = None
         caption = ""
         conversation_id = ""
         user_id_override = ""
+        committed = False
         ATTACH_WEB_DIR.mkdir(parents=True, exist_ok=True)
 
-        async for part in reader:
-            if part.name == "image":
-                content_type = (part.headers.get("Content-Type") or "").split(";", 1)[0].lower()
-                if content_type not in ALLOWED_IMAGE_TYPES:
-                    return web.json_response({"error": "unsupported image type"}, status=415)
-                ext = Path(part.filename or "img.png").suffix or ".png"
-                image_path = ATTACH_WEB_DIR / f"{uuid.uuid4().hex}{ext}"
-                size = 0
-                with open(image_path, "wb") as f:
-                    while True:
-                        chunk = await part.read_chunk()
-                        if not chunk:
-                            break
-                        size += len(chunk)
-                        if size > MAX_IMAGE_UPLOAD_SIZE:
-                            f.close()
-                            image_path.unlink(missing_ok=True)
-                            return web.json_response({"error": "image too large"}, status=413)
-                        f.write(chunk)
-            elif part.name == "caption":
-                caption = (await part.text()).strip()
-            elif part.name == "conversation_id":
-                conversation_id = (await part.text()).strip()
-            elif part.name == "user_id":
-                user_id_override = (await part.text()).strip()
-
-        if image_path is None:
-            return web.json_response({"error": "no image"}, status=400)
-
-        if vision is None:
-            return web.json_response(
-                {"error": "视觉识别未配置"}, status=400
-            )
-
         try:
-            resolved_user_id, _conv, bound_persona_id = _resolve_user_id_from_conversation(
-                conversation_id, app_components,
+            async for part in reader:
+                if part.name == "image":
+                    content_type = (
+                        (part.headers.get("Content-Type") or "")
+                        .split(";", 1)[0]
+                        .strip()
+                        .lower()
+                    )
+                    ext = _IMAGE_EXT_BY_CONTENT_TYPE.get(content_type)
+                    if ext is None or content_type not in ALLOWED_IMAGE_TYPES:
+                        return web.json_response({"error": "unsupported image type"}, status=415)
+                    # 防止重复 image part 遗留孤儿文件
+                    if image_path is not None:
+                        image_path.unlink(missing_ok=True)
+                        image_path = None
+                    candidate_path = ATTACH_WEB_DIR / f"{uuid.uuid4().hex}{ext}"
+                    size = 0
+                    too_large = False
+                    with open(candidate_path, "wb") as f:
+                        while True:
+                            chunk = await part.read_chunk()
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > MAX_IMAGE_UPLOAD_SIZE:
+                                too_large = True
+                                break
+                            f.write(chunk)
+                    if too_large:
+                        candidate_path.unlink(missing_ok=True)
+                        return web.json_response({"error": "image too large"}, status=413)
+                    image_path = candidate_path
+                elif part.name == "caption":
+                    caption = (await part.text()).strip()
+                elif part.name == "conversation_id":
+                    conversation_id = (await part.text()).strip()
+                elif part.name == "user_id":
+                    user_id_override = (await part.text()).strip()
+
+            if image_path is None:
+                return web.json_response({"error": "no image"}, status=400)
+
+            if vision is None:
+                return web.json_response(
+                    {"error": "视觉识别未配置"}, status=400
+                )
+
+            try:
+                resolved_user_id, _conv, bound_persona_id = _resolve_user_id_from_conversation(
+                    conversation_id, app_components,
+                )
+            except _ConversationNotFound as e:
+                return web.json_response(
+                    {"error": f"conversation not found: {e}"}, status=404
+                )
+            # S6.1: identity is authoritative — a client-form user_id may not override
+            # the conversation-bound identity; reject any mismatch.
+            forged = _guard_client_identity(user_id_override, resolved_user_id, where="/api/upload")
+            if forged is not None:
+                return forged
+            user_id = resolved_user_id
+            persona_id = bound_persona_id or DEFAULT_PERSONA_ID
+            scope_id = _memory_scope_from_conversation(
+                _conv, app_components, resolved_user_id, persona_id,
             )
-        except _ConversationNotFound as e:
-            return web.json_response(
-                {"error": f"conversation not found: {e}"}, status=404
+            effective_scope = _effective_scope(scope_id, user_id)
+            history_user_id = effective_scope
+            image_url = f"/attachments/web/{image_path.name}"
+
+            # ---- PawzoChat/微信式流程：立即返回，后台识别 ----
+            # 1) 立刻启动视觉识别（用户打字期间并行跑）
+            vision_prompt = (
+                "请客观描述这张图片的内容：画面里有什么、是什么场景、"
+                "有什么值得注意的细节。只描述事实，不要加表情、语气和评价。"
             )
-        # S6.1: identity is authoritative — a client-form user_id may not override
-        # the conversation-bound identity; reject any mismatch.
-        forged = _guard_client_identity(user_id_override, resolved_user_id, where="/api/upload")
-        if forged is not None:
-            return forged
-        user_id = resolved_user_id
-        persona_id = bound_persona_id or DEFAULT_PERSONA_ID
-        scope_id = _memory_scope_from_conversation(
-            _conv, app_components, resolved_user_id, persona_id,
-        )
-        history_user_id = scope_id or user_id
-        image_url = f"/attachments/web/{image_path.name}"
+            desc_task = asyncio.create_task(
+                vision.process(str(image_path), vision_prompt)
+            )
+            entry = {
+                "url": image_url,
+                "path": str(image_path),
+                "desc_task": desc_task,
+                "ts": asyncio.get_running_loop().time(),
+                "user_id": user_id,
+                "persona_id": persona_id,
+                "history_uid": history_user_id,
+                "scope_id": scope_id,
+                "effective_scope": effective_scope,
+            }
+            # 2) 同 scope 已有未聚合图片 → 立即按"只发图"处理旧的（多图连发各回各的）
+            old = pending_images.pop(effective_scope, None)
+            if old is not None:
+                asyncio.create_task(_consume_pending_image(old, text=""))
+            pending_images[effective_scope] = entry
+            committed = True
 
-        # ---- PawzoChat/微信式流程：立即返回，后台识别 ----
-        # 1) 立刻启动视觉识别（用户打字期间并行跑）
-        vision_prompt = (
-            "请客观描述这张图片的内容：画面里有什么、是什么场景、"
-            "有什么值得注意的细节。只描述事实，不要加表情、语气和评价。"
-        )
-        desc_task = asyncio.create_task(
-            vision.process(str(image_path), vision_prompt)
-        )
-        entry = {
-            "url": image_url,
-            "path": str(image_path),
-            "desc_task": desc_task,
-            "ts": asyncio.get_event_loop().time(),
-            "user_id": user_id,
-            "persona_id": persona_id,
-            "history_uid": history_user_id,
-            "scope_id": scope_id,
-        }
-        # 2) 同 scope 已有未聚合图片 → 立即按"只发图"处理旧的（多图连发各回各的）
-        old = pending_images.pop(scope_id, None)
-        if old is not None:
-            asyncio.create_task(_consume_pending_image(old, text=""))
-        pending_images[scope_id] = entry
+            # 3) 看门任务：去抖窗口内没有文字来认领 → 自动按"只发图"处理。
+            #    窗口与前端去抖对齐（max(8, 去抖延迟+3)）：前端图片已加入去抖
+            #    序列，文字可能把窗口推得比 8 秒更久，看门不能抢先。
+            _deb = float(
+                (getattr(app_components, "advanced_config", {}) or {}).get("debounce_seconds", 3) or 3
+            )
+            _watchdog_delay = max(8.0, _deb + 3.0)
 
-        # 3) 看门任务：去抖窗口内没有文字来认领 → 自动按"只发图"处理。
-        #    窗口与前端去抖对齐（max(8, 去抖延迟+3)）：前端图片已加入去抖
-        #    序列，文字可能把窗口推得比 8 秒更久，看门不能抢先。
-        _deb = float(
-            (getattr(app_components, "advanced_config", {}) or {}).get("debounce_seconds", 3) or 3
-        )
-        _watchdog_delay = max(8.0, _deb + 3.0)
+            async def _watchdog():
+                await asyncio.sleep(_watchdog_delay)
+                if pending_images.get(effective_scope) is entry:
+                    pending_images.pop(effective_scope, None)
+                    await _consume_pending_image(entry, text="")
 
-        async def _watchdog():
-            await asyncio.sleep(_watchdog_delay)
-            if pending_images.get(scope_id) is entry:
-                pending_images.pop(scope_id, None)
-                await _consume_pending_image(entry, text="")
-
-        asyncio.create_task(_watchdog())
-        logger.info(
-            f"WebUI image accepted: {image_url} (watchdog {_watchdog_delay:.0f}s)"
-        )
-        return web.json_response({"ok": True, "image_url": image_url})
+            asyncio.create_task(_watchdog())
+            logger.info(
+                f"WebUI image accepted: {image_url} (watchdog {_watchdog_delay:.0f}s)"
+            )
+            return web.json_response({"ok": True, "image_url": image_url})
+        finally:
+            if not committed and image_path is not None:
+                image_path.unlink(missing_ok=True)
 

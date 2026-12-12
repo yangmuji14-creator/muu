@@ -12,7 +12,10 @@
 
 import json
 import re
+import time
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from loguru import logger
 
 from core.utils import parse_json_response
@@ -20,6 +23,8 @@ from .analyzer import EmotionAnalyzer, EmotionType, EmotionResult
 from ..llm.base import BaseLLM
 from ..social.affection.mapper import AffectionMapper
 from ..social.affection.constants import AffectionDirection, AffectionLevel
+
+_active_emotion_scope: ContextVar[str] = ContextVar("emotion_analyzer_scope", default="default")
 
 
 # ── 丰富输出解析 ────────────────────────────────────────────
@@ -277,21 +282,58 @@ class LLMEmotionAnalyzer:
         **{emotion.value: emotion for emotion in EmotionType},
     }
 
-    def __init__(self, llm: BaseLLM | None = None):
+    DEFAULT_DEGRADED_COOLDOWN = 60.0  # 连续失败进入降级后跳过 LLM 的冷却窗口（秒）
+
+    def __init__(
+        self,
+        llm: BaseLLM | None = None,
+        degraded_cooldown: float = DEFAULT_DEGRADED_COOLDOWN,
+    ):
         self._llm = llm
-        self._trajectory = EmotionTrajectory()
+        self._trajectories: dict[str, EmotionTrajectory] = {
+            "default": EmotionTrajectory(),
+        }
+        self._trajectory = self._trajectories["default"]
         self._failure_count = 0
         self._degraded = False
         self._max_failures = 3
+        self._degraded_cooldown = max(0.0, float(degraded_cooldown))
+        self._degraded_until: float = 0.0
 
     def set_llm(self, llm: BaseLLM) -> None:
         """延迟设置 LLM（首次对话时初始化）"""
         self._llm = llm
 
+    def _resolve_scope(self, user_id: str | None = None, scope_id: str | None = None) -> str:
+        return scope_id or user_id or _active_emotion_scope.get() or "default"
+
+    @contextmanager
+    def scope(self, scope_id: str | None):
+        """为当前异步/线程上下文绑定活跃情感轨迹作用域。"""
+        token = _active_emotion_scope.set(scope_id or "default")
+        try:
+            yield
+        finally:
+            _active_emotion_scope.reset(token)
+
+    def get_trajectory(
+        self,
+        user_id: str | None = None,
+        *,
+        scope_id: str | None = None,
+    ) -> EmotionTrajectory:
+        """获取指定用户/作用域的情感轨迹（缺省使用当前上下文或 "default"）。"""
+        key = self._resolve_scope(user_id=user_id, scope_id=scope_id)
+        traj = self._trajectories.get(key)
+        if traj is None:
+            traj = EmotionTrajectory()
+            self._trajectories[key] = traj
+        return traj
+
     @property
     def trajectory(self) -> EmotionTrajectory:
-        """获取情感轨迹"""
-        return self._trajectory
+        """获取当前活跃作用域（默认 "default"）的情感轨迹"""
+        return self.get_trajectory()
 
     @staticmethod
     def parse_affection_llm_output(data: dict | str) -> dict:
@@ -404,28 +446,41 @@ class LLMEmotionAnalyzer:
         return result
 
     async def analyze(
-        self, text: str, recent_messages: list[dict] | None = None
+        self,
+        text: str,
+        recent_messages: list[dict] | None = None,
+        *,
+        user_id: str | None = None,
+        scope_id: str | None = None,
     ) -> tuple[EmotionResult, dict]:
-        """分析文本情感（带上下文感知 + 丰富字段 + 降级机制）
+        """分析文本情感（带上下文感知 + 丰富字段 + 冷却窗口降级机制）
 
         Args:
             text: 要分析的文本
             recent_messages: 最近几条消息（用于上下文感知）
+            user_id: 用户 ID（用于隔离情感轨迹，缺省使用当前上下文或 "default"）
+            scope_id: 会话作用域 ID（优先级高于 user_id）
 
         Returns:
             (EmotionResult, enriched_dict) 元组。
             enriched_dict 包含 emotion_understanding、affection_impact、personality_shift、response_guidance。
         """
+        traj = self.get_trajectory(user_id=user_id, scope_id=scope_id)
         if not text:
             result = EmotionResult(EmotionType.NEUTRAL, 0.0, [])
-            self._trajectory.add(result)
+            traj.add(result)
             return result, _default_enriched()
 
         result = None
         enriched = None
 
-        # 第一步：尝试 LLM 丰富分析（即使降级也试一次 — 用于恢复）
-        if self._llm:
+        # 第一步：尝试 LLM 丰富分析；处于降级冷却窗口内时跳过 LLM 直接回退关键词分析，
+        # 冷却期满后放行一次探测以自动恢复。
+        now = time.monotonic()
+        should_try_llm = self._llm is not None and (
+            not self._degraded or now >= self._degraded_until
+        )
+        if should_try_llm:
             try:
                 enriched = await self._llm_enriched_analyze(text, recent_messages)
 
@@ -458,9 +513,10 @@ class LLMEmotionAnalyzer:
                         keywords=[f"LLM:{reason}"] if reason else [],
                     )
 
-                # 成功：重置失败计数
+                # 成功：重置失败计数并退出降级模式
                 self._failure_count = 0
                 self._degraded = False
+                self._degraded_until = 0.0
                 logger.debug(f"LLM emotion: {result.emotion.value} ({result.intensity:.2f})")
 
             except Exception as e:
@@ -468,15 +524,16 @@ class LLMEmotionAnalyzer:
                 self._failure_count += 1
                 if self._failure_count >= self._max_failures:
                     self._degraded = True
+                    self._degraded_until = time.monotonic() + self._degraded_cooldown
 
-        # 第二步：LLM 失败 → 回退到关键词分析
+        # 第二步：LLM 失败或处于降级冷却窗口 → 回退到关键词分析
         if result is None:
             result = EmotionAnalyzer.analyze(text)
             enriched = _default_enriched()
             logger.debug(f"Using keyword emotion: {result.emotion.value}")
 
-        # 记录到轨迹
-        self._trajectory.add(result)
+        # 记录到对应用户/作用域的轨迹
+        traj.add(result)
         return result, enriched
 
     # ── 内部方法 ──────────────────────────────────────────────

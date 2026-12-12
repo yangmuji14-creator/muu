@@ -106,12 +106,16 @@ def load_advanced() -> dict:
         "proactive_interval_max": 180,
         "proactive_missing_days": 2,
         "proactive_min_level": 20,
+        "proactive_tick_seconds": 120,
+        "proactive_quiet_minutes": 15,
         # 自动从对话提取长期记忆。后台执行, 不阻塞回复; 关掉会让长期记忆基本空转。
         "auto_extract_memory": True,
         "brain_enabled": True,
         "brain_max_tokens": 1000,
+        "brain_runtime_tokens": 300,
         "brain_debug": False,
         "checker_enabled": True,
+        "reply_token_budget": 600,
         # 图片处理方式: auto(按模型能力) / direct(强制直连主模型) / vision(强制走视觉模型)
         "image_mode": "auto",
         "vision_model": {

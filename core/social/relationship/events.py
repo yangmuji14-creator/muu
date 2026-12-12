@@ -13,6 +13,7 @@
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -78,7 +79,7 @@ class RelationshipEventStorage:
 
     def _init_db(self):
         from core.storage.db import open_db
-        with open_db(self._db_path) as conn:
+        with closing(open_db(self._db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS relationship_events (
                     id          TEXT PRIMARY KEY,

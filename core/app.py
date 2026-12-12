@@ -6,6 +6,7 @@
 import asyncio
 import inspect
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ from core.emotion.mood import MoodEngine
 from core.social.affection.storage import UnifiedAffectionStorage
 from core.social.affection.migration import migrate_from_legacy
 from core.chat import ChatHandler
+from core.chat.scope_registry import ScopeExecutionRegistry
 from core.brain import BrainCoordinator, BrainConfig
 from core.tools.mcp_manager import MCPManager
 from core.multimodal.vision import VisionManager
@@ -111,6 +113,8 @@ class AppComponents:
     adapter_manager: Any = None
     # ProactiveRunner 实例（Web 模式下由 webui/server.py 启动；CLI 不用）
     proactive_runner: Any = None
+    # Per-scope 串行执行锁（Web / WeChat 共用）
+    scope_registry: Any = None
 
 
 class ComponentBuilder:
@@ -177,11 +181,12 @@ class ComponentBuilder:
         )
 
     def build_proactive(self, persona_loader, memory_mgr, unified_storage, mood_manager,
-                        open_loop=None) -> ProactiveMessenger:
+                        open_loop=None, chat_history=None) -> ProactiveMessenger:
         return ProactiveMessenger(
             persona_loader, memory_mgr, unified_storage,
             mood_engine=mood_manager,
             open_loop=open_loop,
+            chat_history=chat_history,
             config=self.config,
         )
 
@@ -268,6 +273,7 @@ class ComponentBuilder:
         proactive = self.build_proactive(
             persona_loader, memory_mgr, unified_storage, mood_manager,
             open_loop=open_loop,
+            chat_history=chat_history,
         )
 
         # The diary writer is independent from per-reply runtime state. It uses
@@ -329,7 +335,8 @@ class ComponentBuilder:
             mcp_manager=mcp_manager, vision_manager=vision_manager,
         )
 
-        return AppComponents(
+        scope_registry = ScopeExecutionRegistry()
+        components = AppComponents(
             registry=registry, memory_mgr=memory_mgr, persona_loader=persona_loader,
             conversation_store=conversation_store,
             personality_engine=personality_engine, chat_history=chat_history,
@@ -338,7 +345,10 @@ class ComponentBuilder:
             life_summary=life_summary, unified_storage=unified_storage,
             handler=handler, advanced_config=self.config, brain=brain,
             mcp_manager=mcp_manager, vision_manager=vision_manager,
+            scope_registry=scope_registry,
         )
+        handler._app = components
+        return components
 
 
 def create_components(data_dir: str | Path | None = None) -> AppComponents:
@@ -489,6 +499,15 @@ def make_message_handler(app, pipeline, debounce):
         else:
             user_id = message.user_id
 
+        scope_registry = getattr(app, "scope_registry", None)
+        lock_scope = scope_id or user_id
+
+        async def _run_in_scope(coro_fn):
+            if scope_registry is not None and hasattr(scope_registry, "run_exclusive"):
+                async with scope_registry.run_exclusive(lock_scope):
+                    return await coro_fn()
+            return await coro_fn()
+
         # 语音消息：落库（Web 端语音条可听）+ 友好回复。转写（ASR）已移除，
         # 如需语音转文字可在此接入。iLink SDK 的 msg.save() 会 AES 解密音频。
         if message.metadata.get("is_voice"):
@@ -496,7 +515,8 @@ def make_message_handler(app, pipeline, debounce):
             history = getattr(app, "chat_history", None)
             history_uid = scope_id or user_id
             voice_url = _image_url_from_path(voice_path)  # 同一 attachments 静态机制
-            try:
+
+            async def _handle_voice():
                 if history is not None:
                     history.add_message(
                         history_uid, "user", "[语音]",
@@ -517,21 +537,69 @@ def make_message_handler(app, pipeline, debounce):
                         pass
                     return reply
                 return "收到语音了~"
+
+            try:
+                return await _run_in_scope(_handle_voice)
             except Exception as e:
                 logger.error(f"WeChat voice handling failed: {e}")
                 return "语音接收失败了，请稍后再试~"
 
-        # 图片消息：直接走 Vision Pipeline，不走去抖
+        # 图片消息：统一单次路由（尊重 image_mode 与人设管线），经 per-scope 锁串行执行
         if message.metadata.get("is_image"):
             image_path = message.metadata.get("image_path", "")
             if image_path and app.vision_manager:
+                image_url = _image_url_from_path(image_path)
+                image_text = message.metadata.get("image_text", "") or ""
+
                 try:
-                    # 图片静态 URL（供 Web 端渲染真实图片）：适配器已把图片
-                    # 存到 data/attachments/ 下的才能推导出 URL。
-                    image_url = _image_url_from_path(image_path)
-                    # 取得图片附文（用户发送图片时附带的话）
-                    image_text = message.metadata.get("image_text", "") or ""
-                    # 视觉识别：只要求纯事实描述，语气由主模型添加
+                    sig_params = inspect.signature(pipeline.process).parameters
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig_params.values()
+                    )
+                    pipeline_parameters = set(sig_params.keys())
+                except (TypeError, ValueError, AttributeError):
+                    has_var_kw = False
+                    pipeline_parameters = set()
+
+                def _accepts(param: str) -> bool:
+                    return has_var_kw or param in pipeline_parameters
+
+                vision_mode = str(
+                    getattr(app.vision_manager, "image_mode", "auto") or "auto"
+                ).strip().lower()
+                if vision_mode == "direct":
+                    use_direct = True
+                elif vision_mode == "vision":
+                    use_direct = False
+                else:
+                    use_direct = bool(
+                        getattr(app.vision_manager, "main_is_multimodal", False)
+                    )
+
+                async def _handle_image():
+                    pipeline_kwargs: dict[str, Any] = {}
+                    if _accepts("image"):
+                        pipeline_kwargs["image"] = image_url or None
+                    if scope_id and _accepts("scope_id"):
+                        pipeline_kwargs["scope_id"] = scope_id
+
+                    # 路径 A：主模型原生多模态直连（image_mode=direct 或 auto+多模态）
+                    # 直接通过 ChatPipeline.process(attach_image=True) 一次调用完成，
+                    # 保留完整人设、记忆、情绪、历史落库与 SSE 推送。
+                    if use_direct and _accepts("attach_image") and _accepts("image_path"):
+                        pipeline_kwargs["image_path"] = image_path
+                        pipeline_kwargs["attach_image"] = True
+                        reply, _ = await pipeline.process(
+                            user_id,
+                            image_text or "[图片]",
+                            resolved_persona_id,
+                            **pipeline_kwargs,
+                        )
+                        return reply
+
+                    # 路径 B：备用视觉模型（image_mode=vision 或纯文本主模型）
+                    # 单次调用 app.vision_manager.process 获取纯事实描述，再交给主模型按人设回复。
                     vision_prompt = (
                         "请客观描述这张图片的内容：画面里有什么、是什么场景、"
                         "有什么值得注意的细节。只描述事实，不要加表情、语气和评价。"
@@ -539,52 +607,29 @@ def make_message_handler(app, pipeline, debounce):
                     vision_result = await app.vision_manager.process(
                         image_path, vision_prompt
                     )
-                    history = getattr(app, "chat_history", None)
-                    history_uid = scope_id or user_id
+                    result_str = str(vision_result or "").strip()
+                    if result_str.startswith("[图片识别未配置"):
+                        return "收到图片了，但视觉识别还没配置~"
+                    if (
+                        not result_str
+                        or result_str.startswith("[图片识别失败")
+                        or result_str.startswith("[图片不存在")
+                    ):
+                        return "图片识别失败了，请稍后再试~"
+
                     clean_desc = app.vision_manager.single_line_description(vision_result)
-                    if app.vision_manager.main_is_multimodal:
-                        # 多模态直答：pipeline 不经过，历史需手动落库
-                        # （此前漏落库，图片对话在 Web 端历史里完全消失）
-                        if history is not None:
-                            history.add_message(
-                                history_uid, "user",
-                                image_text or "[图片]",
-                                platform="wechat",
-                                persona_id=resolved_persona_id,
-                                image=image_url or None,
-                            )
-                            history.add_message(
-                                history_uid, "assistant", vision_result,
-                                platform="wechat",
-                                persona_id=resolved_persona_id,
-                            )
-                        try:
-                            from core.runtime.event_bus import publish_history_changed
-                            publish_history_changed(history_uid, platform="wechat")
-                        except Exception:
-                            pass
-                        return vision_result
-                    else:
-                        # 降级模式：视觉描述 + 用户文字 → 主模型生成回复
-                        # 存储与显示分离：content=用户真实输入，描述走 image_desc
-                        pipeline_kwargs = {
-                            "image": image_url or None,
-                            "image_desc": clean_desc,
-                        }
-                        if scope_id:
-                            try:
-                                pipeline_parameters = inspect.signature(
-                                    pipeline.process
-                                ).parameters
-                            except (TypeError, ValueError):
-                                pipeline_parameters = {}
-                            if "scope_id" in pipeline_parameters:
-                                pipeline_kwargs["scope_id"] = scope_id
-                        reply, _ = await pipeline.process(
-                            user_id, image_text or "[图片]", resolved_persona_id,
-                            **pipeline_kwargs,
-                        )
-                        return reply
+                    if _accepts("image_desc"):
+                        pipeline_kwargs["image_desc"] = clean_desc
+                    reply, _ = await pipeline.process(
+                        user_id,
+                        image_text or "[图片]",
+                        resolved_persona_id,
+                        **pipeline_kwargs,
+                    )
+                    return reply
+
+                try:
+                    return await _run_in_scope(_handle_image)
                 except Exception as e:
                     logger.error(f"Vision processing failed: {e}")
                     return "图片识别失败了，请稍后再试~"
@@ -629,23 +674,36 @@ async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
 
     # 共享 pipeline（从 ChatHandler 复用）
     pipeline = app.handler.pipeline
-    debounce_seconds = app.advanced_config.get("debounce_seconds", 3)
+    try:
+        raw_debounce = app.advanced_config.get("debounce_seconds", 3)
+        debounce_seconds = float(3 if raw_debounce is None else raw_debounce)
+    except (TypeError, ValueError):
+        debounce_seconds = 3.0
 
     # 统一去抖管理器
-    debounce = DebounceManager(debounce_seconds, pipeline, app, manager)
+    debounce = DebounceManager(max(0.0, debounce_seconds), pipeline, app, manager)
 
     # 注册 CLI（始终启用）
     cli = CLIAdapter()
     manager.register(cli)
 
+    def _safe_default_model():
+        if app.registry is None:
+            return None
+        try:
+            available = getattr(app.registry, "available_models", None)
+            if available is not None and not available:
+                return None
+            return app.registry.get()
+        except Exception:
+            return None
+
     # 注册指定平台
     for platform in platforms:
         if platform == "wechat":
+            default_model = _safe_default_model()
             for adapter in _build_wechat_adapters(app.advanced_config):
-                try:
-                    adapter._main_model = app.registry.get()
-                except Exception:
-                    pass
+                adapter._main_model = default_model
                 manager.register(adapter, account_id=adapter.account_id)
         elif platform == "api":
             manager.register(APIAdapter())
@@ -683,8 +741,10 @@ async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
     # CLI 斜杠命令处理器（本地处理，不走 pipeline）
     cli_commands = CommandHandler(app.handler)
 
+    active_model = _safe_default_model()
+    model_label = getattr(active_model, "model_name", None) or "未配置"
     logger.info(f"多平台模式已启动: {platforms}")
-    logger.info(f"模型: {app.registry.get().model_name}")
+    logger.info(f"模型: {model_label}")
     logger.info(f"人设: {persona_name}")
 
     # 欢迎语
@@ -697,13 +757,62 @@ async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
 
     # CLI 消息去抖队列
     cli_message_queue: list[str] = []
-    cli_debounce_key = f"cli:{user_id}"
+    last_cli_input_at: float | None = None
+
+    async def _run_cli_turn(text: str, *, clear_spinner: bool = False) -> None:
+        first_token = [True]
+        spinner_stop = asyncio.Event()
+
+        def _on_token(token: str):
+            last_reply[0] += token
+            if first_token[0]:
+                spinner_stop.set()
+                if clear_spinner:
+                    print(f"\r{' ' * 50}\r", end="", flush=True)
+                print_reply_token(persona_name, token, True)
+                first_token[0] = False
+            else:
+                print_reply_token(persona_name, token, False)
+
+        spinner = asyncio.create_task(
+            spinner_task(spinner_stop, persona_name)
+        )
+        try:
+            reply, rel_level = await pipeline.process(
+                user_id, text, cli_persona_id,
+                on_token=_on_token,
+                scope_id=cli_scope_id,
+            )
+        finally:
+            if not spinner_stop.is_set():
+                spinner_stop.set()
+            spinner.cancel()
+            try:
+                await spinner
+            except asyncio.CancelledError:
+                pass
+
+        stats.end_level = rel_level
+        if first_token[0]:
+            print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {reply}")
+        else:
+            print()
+        print_rel_change(rel_level)
+        last_reply[0] = ""
 
     # ========== 主循环 ==========
     try:
         while True:
-            # 尝试读取 CLI 输入（非阻塞）
-            user_input = await cli.get_input(timeout=0.5)
+            # 计算本次非阻塞读取超时：有待去抖消息时尊重 debounce_seconds，
+            # 否则保持短超时以响应退出信号，且绝不传入 <= 0 的超时值。
+            if cli_message_queue and debounce_seconds > 0 and last_cli_input_at is not None:
+                remaining = debounce_seconds - (time.monotonic() - last_cli_input_at)
+                if remaining <= 0:
+                    user_input = None
+                else:
+                    user_input = await cli.get_input(timeout=min(0.5, remaining))
+            else:
+                user_input = await cli.get_input(timeout=0.5)
 
             if user_input is not None:
                 cli_persona_id = getattr(
@@ -735,6 +844,7 @@ async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
                         if current_persona_id != previous_persona_id:
                             if cli_message_queue:
                                 cli_message_queue.clear()
+                                last_cli_input_at = None
                                 print(
                                     f"  {Colors.DIM}已丢弃切换前尚未发送的消息，避免写入新角色会话{Colors.RESET}"
                                 )
@@ -743,44 +853,12 @@ async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
                 # 不用去抖
                 if debounce_seconds <= 0:
                     stats.message_count += 1
-                    first_token = [True]
-                    spinner_stop = asyncio.Event()
-
-                    def _on_token(token: str):
-                        nonlocal first_token
-                        last_reply[0] += token
-                        if first_token[0]:
-                            spinner_stop.set()
-                            print_reply_token(persona_name, token, True)
-                            first_token[0] = False
-                        else:
-                            print_reply_token(persona_name, token, False)
-
-                    spinner = asyncio.create_task(
-                        spinner_task(spinner_stop, persona_name)
-                    )
-
-                    reply, rel_level = await pipeline.process(
-                        user_id, user_input, cli_persona_id,
-                        on_token=_on_token,
-                        scope_id=cli_scope_id,
-                    )
-
-                    if not spinner_stop.is_set():
-                        spinner_stop.set()
-                    spinner.cancel()
-                    stats.end_level = rel_level
-
-                    if first_token[0]:
-                        print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {reply}")
-                    else:
-                        print()
-                    print_rel_change(rel_level)
-                    last_reply[0] = ""
+                    await _run_cli_turn(user_input, clear_spinner=False)
                     continue
 
                 # 加入 CLI 去抖队列
                 cli_message_queue.append(user_input)
+                last_cli_input_at = time.monotonic()
                 count = len(cli_message_queue)
                 if count == 1:
                     print(f"  {Colors.DIM}⏳ 等待更多消息...（{debounce_seconds} 秒后发送）{Colors.RESET}", flush=True)
@@ -788,55 +866,41 @@ async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
                     print(f"  {Colors.DIM}✓ 已收集 {count} 条消息，继续输入或等待发送{Colors.RESET}", flush=True)
 
             else:
-                # 超时 — 检查是否有 CLI 消息需要发送
-                if cli_message_queue:
+                # 超时 — 仅当去抖窗口到期才发送累积的 CLI 消息
+                if cli_message_queue and (
+                    debounce_seconds <= 0
+                    or last_cli_input_at is None
+                    or (time.monotonic() - last_cli_input_at) >= debounce_seconds
+                ):
                     count = len(cli_message_queue)
                     combined = "\n".join(cli_message_queue)
                     cli_message_queue = []
+                    last_cli_input_at = None
                     stats.message_count += count
-
-                    first_token = [True]
-                    spinner_stop = asyncio.Event()
-
-                    def _on_token(token: str):
-                        nonlocal first_token
-                        last_reply[0] += token
-                        if first_token[0]:
-                            spinner_stop.set()
-                            print(f"\r{' ' * 50}\r", end="", flush=True)
-                            print_reply_token(persona_name, token, True)
-                            first_token[0] = False
-                        else:
-                            print_reply_token(persona_name, token, False)
-
-                    spinner = asyncio.create_task(
-                        spinner_task(spinner_stop, persona_name)
-                    )
-
-                    reply, rel_level = await pipeline.process(
-                        user_id, combined, cli_persona_id,
-                        on_token=_on_token,
-                        scope_id=cli_scope_id,
-                    )
-
-                    if not spinner_stop.is_set():
-                        spinner_stop.set()
-                    spinner.cancel()
-                    stats.end_level = rel_level
-
-                    if first_token[0]:
-                        print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {reply}")
-                    else:
-                        print()
-                    print_rel_change(rel_level)
-                    last_reply[0] = ""
+                    await _run_cli_turn(combined, clear_spinner=True)
 
     except KeyboardInterrupt:
         pass
     finally:
-        # 刷新所有去抖队列
-        await debounce.flush_all()
-        await manager.stop_all()
+        # 刷新所有去抖队列并回收后台资源
+        try:
+            await debounce.flush_all()
+        except Exception as e:
+            logger.warning(f"Debounce flush_all failed: {e}")
+        try:
+            await manager.stop_all()
+        except Exception as e:
+            logger.warning(f"Adapter stop_all failed: {e}")
+        if hasattr(pipeline, "shutdown"):
+            try:
+                await pipeline.shutdown()
+            except Exception as e:
+                logger.warning(f"Pipeline shutdown failed: {e}")
+        if app.mcp_manager is not None and hasattr(app.mcp_manager, "disconnect_all"):
+            try:
+                await app.mcp_manager.disconnect_all()
+            except Exception as e:
+                logger.warning(f"MCP disconnect_all failed: {e}")
 
         # 退出总结
         stats.end_level = int(app.unified_storage.get_level(

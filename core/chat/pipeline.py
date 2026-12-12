@@ -12,6 +12,7 @@
 """
 
 import asyncio
+from contextlib import nullcontext
 import random
 from collections.abc import Callable
 from datetime import datetime
@@ -164,7 +165,6 @@ class ChatPipeline:
         self._relationship_tracker = relationship_tracker
         self._affection_storage = affection_storage
         self._mood_engine = mood_manager
-        self._personality_engine = personality_engine
         self._tool_registry = tool_registry
         self._dialogue_thinker = dialogue_thinker
         self._topic_tracker = topic_tracker
@@ -178,6 +178,7 @@ class ChatPipeline:
         # 运行时状态
         self._last_system_prompt = ""
         self._tasks = BackgroundTaskManager()
+        self._summarizing_users: set[str] = set()
 
         # v1.2：人设一致性检查 & 关系进化
         self._persona_checker = PersonaConsistencyChecker(
@@ -263,7 +264,7 @@ class ChatPipeline:
         memory_user_id = scope_id or user_id
         # ---- 空消息 / 空白消息跳过 ----
         if not content or not content.strip():
-            print(f"\033[2m  💬 请输入消息\033[0m")
+            logger.debug("Empty message skipped for {}", memory_user_id)
             current_level = int(self._affection_storage.get_level(memory_user_id, persona_id)) if self._affection_storage else 50
             return "", current_level
 
@@ -279,6 +280,7 @@ class ChatPipeline:
         # ---- 命令跳过 enrichment ----
         if content.startswith("/"):
             formatted_content, msg_count = format_multi_message(content)
+            user_msg_added = False
             if not skip_user_message:
                 self._chat_history.add_message(
                     memory_user_id, "user", formatted_content,
@@ -288,24 +290,46 @@ class ChatPipeline:
                     sticker=sticker,
                     image=image,
                 )
-            messages = self._chat_history.get_messages(memory_user_id)
-            time_context = get_time_context()
-            memory_context = self._memory_mgr.get_context_prompt(memory_user_id, limit=8, query=content)
-            current_level = int(self._affection_storage.get_level(memory_user_id, persona_id)) if self._affection_storage else 50
-            stable_prompt = PromptBuilder.build_stable(persona)
-            dynamic_context = PromptBuilder.build_dynamic_context(
-                persona,
-                memory_context=memory_context,
-                extra_instructions=f"时间：{time_context}",
-                relationship_level=current_level,
+                user_msg_added = True
+            try:
+                messages = self._chat_history.get_messages(memory_user_id)
+                time_context = get_time_context()
+                memory_context = self._memory_mgr.get_context_prompt(memory_user_id, limit=8, query=content)
+                current_level = int(self._affection_storage.get_level(memory_user_id, persona_id)) if self._affection_storage else 50
+                stable_prompt = PromptBuilder.build_stable(persona)
+                dynamic_context = PromptBuilder.build_dynamic_context(
+                    persona,
+                    memory_context=memory_context,
+                    extra_instructions=f"时间：{time_context}",
+                    relationship_level=current_level,
+                )
+                request_messages = insert_dynamic_context(messages, dynamic_context)
+                self._last_system_prompt = "\n\n".join((stable_prompt, dynamic_context))
+                reply = await self._llm_call_with_tools(
+                    request_messages, stable_prompt, on_token, on_event,
+                )
+            except BaseException:
+                if user_msg_added and hasattr(self._chat_history, "delete_last_messages"):
+                    self._chat_history.delete_last_messages(memory_user_id, 1)
+                raise
+            # LLM 失败时 reply 带哨兵标记：回滚已写入的用户消息并剥离哨兵后返回
+            if reply.startswith(ERROR_REPLY_MARK):
+                if user_msg_added and hasattr(self._chat_history, "delete_last_messages"):
+                    self._chat_history.delete_last_messages(memory_user_id, 1)
+                return _strip_error_mark(reply), current_level
+            # 正常斜杠命令回复需完整落库，避免历史中只留孤立 user 轮次
+            self._chat_history.add_message(
+                memory_user_id, "assistant", reply,
+                platform=parsed_uid["platform"],
+                persona_id=persona_id,
+                account_id=parsed_uid["account_id"],
             )
-            request_messages = insert_dynamic_context(messages, dynamic_context)
-            self._last_system_prompt = "\n\n".join((stable_prompt, dynamic_context))
-            reply = await self._llm_call_with_tools(
-                request_messages, stable_prompt, on_token, on_event,
-            )
-            # LLM 失败时 reply 带哨兵标记：剥离后返回，不落库（同主路径）
-            return _strip_error_mark(reply), current_level
+            try:
+                from core.runtime.event_bus import publish_history_changed
+                publish_history_changed(memory_user_id, platform=parsed_uid["platform"])
+            except Exception as e:
+                logger.debug(f"event_bus publish skipped: {e}")
+            return reply, current_level
 
         formatted_content, msg_count = format_multi_message(content)
         preview = self._enricher.preview(memory_user_id, content, persona_id)
@@ -315,6 +339,7 @@ class ChatPipeline:
 
         # Store immediately with the local preview. The richer analysis runs in
         # parallel with prompt assembly and the user-visible model response.
+        user_msg_added = False
         if not skip_user_message:
             self._chat_history.add_message(
                 memory_user_id, "user", formatted_content,
@@ -328,6 +353,7 @@ class ChatPipeline:
                 image=image,
                 image_desc=image_desc,
             )
+            user_msg_added = True
 
         messages = inject_image_descriptions(
             self._chat_history.get_messages(memory_user_id)
@@ -335,7 +361,10 @@ class ChatPipeline:
 
         # Topic/identity extraction is local and can proceed while enrichment runs.
         if not skip_user_message and self._topic_tracker:
-            self._topic_tracker.update(content)
+            try:
+                self._topic_tracker.update(content, scope_id=memory_user_id)
+            except TypeError:
+                self._topic_tracker.update(content)
         if self._open_loop and not skip_user_message:
             self._open_loop.detect(memory_user_id, content)
         if self._identity and not skip_user_message:
@@ -345,17 +374,23 @@ class ChatPipeline:
                 logger.warning(f"Identity extraction failed for {memory_user_id}: {e}")
 
         self._context_assembler.mcp_manager = getattr(self, "_mcp_manager", None)
-        prompt_context = await self._context_assembler.build(
-            user_id=memory_user_id,
-            persona_id=persona_id,
-            persona=persona,
-            content=content,
-            messages=messages,
-            relationship_level=rel_level,
-            message_count=msg_count,
-            thought=None,
-            retrieve_fallback=self._retrieve_relevant_memories,
+        topic_scope_cm = (
+            self._topic_tracker.scope(memory_user_id)
+            if self._topic_tracker is not None and hasattr(self._topic_tracker, "scope")
+            else nullcontext()
         )
+        with topic_scope_cm:
+            prompt_context = await self._context_assembler.build(
+                user_id=memory_user_id,
+                persona_id=persona_id,
+                persona=persona,
+                content=content,
+                messages=messages,
+                relationship_level=rel_level,
+                message_count=msg_count,
+                thought=None,
+                retrieve_fallback=self._retrieve_relevant_memories,
+            )
         stable_prompt = prompt_context.stable_prompt
         request_messages = prompt_context.request_messages
         self._last_system_prompt = "\n\n".join(
@@ -443,7 +478,23 @@ class ChatPipeline:
             ),
             name=f"enrich:{memory_user_id}",
         )
-        reply = await reply_task
+        try:
+            reply = await reply_task
+        except BaseException:
+            if enrichment_task is not None and not enrichment_task.done():
+                enrichment_task.cancel()
+            if user_msg_added and hasattr(self._chat_history, "delete_last_messages"):
+                self._chat_history.delete_last_messages(memory_user_id, 1)
+            raise
+        if reply.startswith(ERROR_REPLY_MARK):
+            # LLM 调用失败：取消未完成的后台 enrichment、回滚孤立的 user 消息，
+            # 返回友好文案但不落库、不进记忆/后处理
+            # （此前用中文前缀判断，会误杀以"哎呀"开头的正常回复）
+            if enrichment_task is not None and not enrichment_task.done():
+                enrichment_task.cancel()
+            if user_msg_added and hasattr(self._chat_history, "delete_last_messages"):
+                self._chat_history.delete_last_messages(memory_user_id, 1)
+            return _strip_error_mark(reply), rel_level
         # Drain only work that is already runnable. Nested gather/tasks need a
         # few scheduler turns; none of these yields waits for network I/O.
         for _ in range(4):
@@ -457,10 +508,6 @@ class ChatPipeline:
                 raise
             except Exception as e:
                 logger.debug(f"Concurrent enrichment failed: {e}")
-        if reply.startswith(ERROR_REPLY_MARK):
-            # LLM 调用失败：返回友好文案但不落库、不进记忆/后处理
-            # （此前用中文前缀判断，会误杀以"哎呀"开头的正常回复）
-            return _strip_error_mark(reply), rel_level
 
         # ---- v1.2：人设一致性检查 ----
         try:
@@ -515,8 +562,8 @@ class ChatPipeline:
         # 任何失败都不能影响主流程。
         try:
             from core.runtime.event_bus import publish_history_changed
-            publish_history_changed(scope_id or "", platform=parsed_uid["platform"])
-            logger.debug(f"event_bus: published history_changed key={scope_id or ''!r}")
+            publish_history_changed(memory_user_id, platform=parsed_uid["platform"])
+            logger.debug(f"event_bus: published history_changed key={memory_user_id!r}")
         except Exception as e:
             logger.debug(f"event_bus publish skipped: {e}")
         # /regen（skip_user_message=True）不重复进短期记忆、不重复提取：
@@ -540,9 +587,12 @@ class ChatPipeline:
             # 用户主动关掉了自动提取：保持原行为（只走规则写入）
             self._memory_mgr.add_memory_sync(memory_user_id, content)
         threshold = self._config.get("summarize_threshold", 15)
-        short_ms = self._chat_history.get_short_memories(memory_user_id)
-        if len(short_ms) >= threshold:
-            self._run_background(self._summarize_memories(memory_user_id, short_ms))
+        short_ms = list(self._chat_history.get_short_memories(memory_user_id))
+        if len(short_ms) >= threshold and memory_user_id not in self._summarizing_users:
+            self._summarizing_users.add(memory_user_id)
+            task = self._tasks.create(self._summarize_memories(memory_user_id, short_ms))
+            if task is None:
+                self._summarizing_users.discard(memory_user_id)
 
         # ---- v1.3 后台任务 ----
         self._run_background(
@@ -683,13 +733,20 @@ class ChatPipeline:
         """Analyze and commit auxiliary state independently of reply latency."""
         started = monotonic()
         try:
-            enrichment = await self._enricher.analyze(
-                user_id,
-                content,
-                persona_id,
-                persona,
-                skip_user_message=skip_user_message,
+            emotion_scope_cm = (
+                self._llm_emotion_analyzer.scope(user_id)
+                if self._llm_emotion_analyzer is not None
+                and hasattr(self._llm_emotion_analyzer, "scope")
+                else nullcontext()
             )
+            with emotion_scope_cm:
+                enrichment = await self._enricher.analyze(
+                    user_id,
+                    content,
+                    persona_id,
+                    persona,
+                    skip_user_message=skip_user_message,
+                )
             result = self._enricher.apply(
                 user_id, persona_id, persona, enrichment,
             )
@@ -765,14 +822,38 @@ class ChatPipeline:
             logger.debug(f"Background memory extraction failed: {e}")
             raise
 
+    def _consume_short_memories(self, user_id: str, count: int) -> None:
+        """只移除已总结的前 count 条短期记忆，避免清掉总结期间新写入的轮次。"""
+        if count <= 0:
+            return
+        if hasattr(self._chat_history, "consume_short_memories"):
+            self._chat_history.consume_short_memories(user_id, count)
+            return
+        current = self._chat_history.get_short_memories(user_id)
+        if len(current) <= count:
+            self._chat_history.clear_short_memories(user_id)
+            return
+        del current[:count]
+        if hasattr(self._chat_history, "save"):
+            self._chat_history.save(user_id)
+
     async def _summarize_memories(self, user_id: str, short_memories: list):
-        """后台总结短期记忆"""
+        """后台总结短期记忆（按用户防重入，且只清除已总结条数）"""
+        self._summarizing_users.add(user_id)
+        snapshot = list(short_memories)
+        summarized_count = len(snapshot)
         try:
+            if not snapshot:
+                return
             summarizer = MemorySummarizer(self._llm)
-            summary = await summarizer.summarize(short_memories)
+            summary = await summarizer.summarize(snapshot)
             if summary:
                 await self._memory_mgr.add_memory(user_id, summary, level=4, tags=["总结"])
-                self._chat_history.clear_short_memories(user_id)
-                logger.info(f"Short memory summarized for {user_id}")
+                self._consume_short_memories(user_id, summarized_count)
+                logger.info(
+                    f"Short memory summarized for {user_id} ({summarized_count} items)"
+                )
         except Exception as e:
             logger.warning(f"Background summarization failed: {e}")
+        finally:
+            self._summarizing_users.discard(user_id)

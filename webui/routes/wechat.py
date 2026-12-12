@@ -22,6 +22,15 @@ from aiohttp import web
 from webui.routes.common import *  # noqa: F401,F403
 
 
+def _remove_wechat_credential_files(account_id: str) -> None:
+    """删除微信账号凭证文件及其 .sync 长轮询游标文件。"""
+    creds_path = _wechat_credentials_path(account_id)
+    sync_path = creds_path.with_name(f"{creds_path.name}.sync")
+    for path in (creds_path, sync_path):
+        if path.exists():
+            path.unlink()
+
+
 def register(routes, app_components):
     @routes.get("/api/wechat/accounts")
     async def list_wechat_accounts(_request):
@@ -170,16 +179,16 @@ def register(routes, app_components):
                 try:
                     existing = adapter_manager.get("wechat", account_id)
                     if existing is not None:
-                        await existing.stop()
-                        adapter_manager.unregister("wechat", account_id)
+                        try:
+                            await existing.stop()
+                        finally:
+                            adapter_manager.unregister("wechat", account_id)
                 except Exception as e:
                     logger.warning(f"WeChat delete: failed to stop adapter for {account_id}: {e}")
             accounts = [a for a in accounts if a.get("id") != account_id]
             _save_wechat_accounts_config(accounts)
             _set_runtime_wechat_accounts(app_components, accounts)
-            creds_path = _wechat_credentials_path(account_id)
-            if creds_path.exists():
-                creds_path.unlink()
+            _remove_wechat_credential_files(account_id)
             logger.info(f"WebUI wechat account deleted: {account_id}")
             return web.json_response({"ok": True})
         except Exception as e:
@@ -369,7 +378,19 @@ def register(routes, app_components):
                                     adapter_manager.unregister("wechat", account_id)
                             except Exception:
                                 pass
-                            adapter = WeChatAdapter(account_id=account_id)
+                            main_model = None
+                            registry = getattr(app_components, "registry", None)
+                            if registry is not None:
+                                try:
+                                    available = getattr(registry, "available_models", None)
+                                    if available is None or available:
+                                        main_model = registry.get()
+                                except Exception:
+                                    main_model = None
+                            adapter = WeChatAdapter(
+                                account_id=account_id,
+                                main_model=main_model,
+                            )
                             # 注入 session_expired 回调（watchdog 触发后通知 WebUI）
                             adapter.on_session_expired = _make_session_expired_callback(account_id)
                             adapter_manager.register(adapter, account_id=account_id)
@@ -395,17 +416,18 @@ def register(routes, app_components):
                 return web.json_response(
                     {"error": f"account not configured: {account_id}"}, status=404,
                 )
-            creds_path = _wechat_credentials_path(account_id)
-            if creds_path.exists():
-                creds_path.unlink()
             adapter_manager = getattr(app_components, "adapter_manager", None)
             if adapter_manager is not None:
                 try:
                     adapter = adapter_manager.get("wechat", account_id)
                     if adapter is not None:
-                        await adapter.stop()
+                        try:
+                            await adapter.stop()
+                        finally:
+                            adapter_manager.unregister("wechat", account_id)
                 except Exception as e:
                     logger.warning(f"WeChat logout: failed to stop adapter: {e}")
+            _remove_wechat_credential_files(account_id)
             logger.info(f"WebUI wechat logout: {account_id}")
             return web.json_response({"ok": True})
         except Exception as e:

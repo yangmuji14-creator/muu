@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowsClockwise,
   GitBranch,
@@ -52,21 +52,37 @@ export function MemoryView() {
     persona_id: personaId,
   };
 
+  const loadSeqRef = useRef(0);
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const opts = {
+      conversation_id: activeConversationId || undefined,
+      persona_id: personaId,
+    };
     setLoading(true);
-    const [memRes, sumRes, stRes] = await Promise.all([
-      memoryApi.list({ ...scopeOpts, offset: 0, limit: 80, level_min: 1, level_max: 5 }),
-      memoryApi.lifeSummaries({ ...scopeOpts, limit: 30 }),
-      memoryApi.status(),
-    ]);
-    if (memRes.ok && memRes.data) setMemories(memRes.data.messages || []);
-    if (sumRes.ok && sumRes.data) setSummaries(sumRes.data.summaries || []);
-    if (stRes.ok && stRes.data) setStatus(stRes.data);
-    setLoading(false);
+    try {
+      const [memRes, sumRes, stRes] = await Promise.all([
+        memoryApi.list({ ...opts, offset: 0, limit: 80, level_min: 1, level_max: 5 }),
+        memoryApi.lifeSummaries({ ...opts, limit: 30 }),
+        memoryApi.status(),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      if (memRes.ok && memRes.data) setMemories(memRes.data.messages || []);
+      if (sumRes.ok && sumRes.data) setSummaries(sumRes.data.summaries || []);
+      if (stRes.ok && stRes.data) setStatus(stRes.data);
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
+    }
   }, [activeConversationId, personaId]);
 
   useEffect(() => {
     loadAll();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadAll, stateRevision]);
 
   const handleSelectMemory = async (m: MemoryItem) => {
@@ -139,8 +155,8 @@ export function MemoryView() {
             </h1>
             <p className="mt-0.5 text-[13px] text-[var(--c-text-2)]">
               {memories.length} 条重要记忆 · {summaries.length} 篇成长摘要
-              {status?.loaded !== undefined && (
-                <span> · 向量索引 {status.loaded ? '已就绪' : '关键词模式'}</span>
+              {status && (status.ready ?? status.loaded) !== undefined && (
+                <span> · 向量索引 {(status.ready ?? status.loaded) ? '已就绪' : '关键词模式'}</span>
               )}
             </p>
           </div>
@@ -261,7 +277,7 @@ export function MemoryView() {
                     ) : (
                       semanticHits.map((hit, i) => (
                         <div
-                          key={`${hit.id || i}`}
+                          key={`${hit.memory_id ?? hit.id ?? i}`}
                           className="rounded-[12px] border border-[var(--c-border)] bg-[var(--c-surface)] p-4"
                         >
                           <div className="flex items-center justify-between text-[12px] text-[var(--c-text-2)]">

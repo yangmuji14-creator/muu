@@ -18,6 +18,8 @@ import asyncio
 import json
 import os
 import re
+import signal as _signal
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -35,6 +37,60 @@ _CREDENTIALS_DIR = DATA_DIR / "credentials"
 _ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _ACCOUNT_ID_MAX_LEN = 32
 _ACCOUNT_ID_MIN_LEN = 3
+
+# 附件文件名清洗：剔除路径分隔符、Windows 非法字符、控制字符与 ".." 路径遍历段
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+# 多账号并发启动 weixin-ilink bot.run() 时，保护 signal.signal 不被竞态覆盖为 no-op
+_SIGNAL_PATCH_LOCK = threading.Lock()
+_SIGNAL_PATCH_REFCOUNT = 0
+_SIGNAL_ORIGINAL = None
+
+
+def _acquire_signal_suppression() -> None:
+    """引用计数式屏蔽 signal.signal（0->1 时打补丁，避免多账号竞态）。"""
+    global _SIGNAL_PATCH_REFCOUNT, _SIGNAL_ORIGINAL
+    with _SIGNAL_PATCH_LOCK:
+        if _SIGNAL_PATCH_REFCOUNT == 0:
+            _SIGNAL_ORIGINAL = _signal.signal
+            _signal.signal = lambda _signum, _handler: None
+        _SIGNAL_PATCH_REFCOUNT += 1
+
+
+def _release_signal_suppression() -> None:
+    """引用计数归零（1->0）时恢复原始 signal.signal。"""
+    global _SIGNAL_PATCH_REFCOUNT, _SIGNAL_ORIGINAL
+    with _SIGNAL_PATCH_LOCK:
+        if _SIGNAL_PATCH_REFCOUNT <= 0:
+            return
+        _SIGNAL_PATCH_REFCOUNT -= 1
+        if _SIGNAL_PATCH_REFCOUNT == 0 and _SIGNAL_ORIGINAL is not None:
+            _signal.signal = _SIGNAL_ORIGINAL
+            _SIGNAL_ORIGINAL = None
+
+
+def _sanitize_attachment_component(value: Any, fallback: str = "unknown") -> str:
+    """清洗来自外部消息的标识，构造跨平台安全的附件文件名片段。"""
+    text = str(value or "")
+    text = _INVALID_FILENAME_CHARS_RE.sub("_", text)
+    while ".." in text:
+        text = text.replace("..", "_")
+    text = text.strip(" ._")
+    if not text:
+        return fallback
+    return text[:80]
+
+
+def _safe_attachment_path(base_dir: Path, raw_user: Any, message_id: Any, ext: str) -> str:
+    """在 base_dir 下构造防路径遍历的附件路径。"""
+    safe_user = _sanitize_attachment_component(raw_user, fallback="user")
+    safe_msg_id = _sanitize_attachment_component(message_id, fallback="msg")
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / f"{safe_user}_{safe_msg_id}{suffix}").resolve()
+    if not candidate.is_relative_to(base_resolved):
+        raise ValueError(f"Unsafe attachment path resolved outside {base_resolved}")
+    return str(candidate)
 
 
 def _qrcode_to_terminal(qr_url: str) -> None:
@@ -162,8 +218,9 @@ class WeChatAdapter(BaseAdapter):
         self._running = False
         self._task: asyncio.Task | None = None
 
-        # 图片识别状态：图片一到立刻启动视觉，文字到达后组合
+        # 图片聚合状态：等待短暂窗口合并随后到达的配文，交由统一 handler 处理
         self._pending_vision: dict[str, dict] = {}
+        self._image_text_wait: float = 2.0
 
         # Session 过期检测（watchdog 触发后置 True，WebUI 轮询读此标记弹 QR）
         self.session_expired: bool = False
@@ -431,16 +488,12 @@ class WeChatAdapter(BaseAdapter):
 
         # 在独立守护线程中运行 bot.run()（不能用 run_in_executor，
         # 因为 bot.run() 内部使用 signal 模块，只能在主线程中设置信号）
-        import threading
-
         def _run_bot():
-            import signal as _signal
-            _original_signal = _signal.signal
-            _signal.signal = lambda _signum, _handler: None
+            _acquire_signal_suppression()
             try:
                 self._bot.run()
             finally:
-                _signal.signal = _original_signal
+                _release_signal_suppression()
 
         bot_thread = threading.Thread(target=_run_bot, daemon=True)
         bot_thread.start()
@@ -546,7 +599,7 @@ class WeChatAdapter(BaseAdapter):
 
         voice_dir = DATA_DIR / "attachments" / "wechat" / "voices"
         voice_dir.mkdir(parents=True, exist_ok=True)
-        voice_path = str(voice_dir / f"{raw_user}_{msg.message_id}.mp3")
+        voice_path = _safe_attachment_path(voice_dir, raw_user, msg.message_id, ".mp3")
 
         try:
             loop = asyncio.get_running_loop()
@@ -574,7 +627,9 @@ class WeChatAdapter(BaseAdapter):
         # 走统一 handler（core/app.py 的 is_voice 分支负责落库+回复+SSE）
         if self._handler:
             meta = {
+                "context_token": getattr(msg, "context_token", ""),
                 "from_user": msg.from_user,
+                "raw_message": msg,
                 "is_voice": True,
                 "voice_path": voice_path,
             }
@@ -587,7 +642,17 @@ class WeChatAdapter(BaseAdapter):
                     timestamp="",
                     metadata=meta,
                 )
-                await self._handler(message)
+                reply = await self._handler(message)
+                if reply:
+                    if hasattr(msg, "reply_text"):
+                        await self._send_segmented(asyncio.get_running_loop(), msg, reply)
+                    else:
+                        await self.send(
+                            user_id,
+                            reply,
+                            context_token=getattr(msg, "context_token", None),
+                        )
+                    logger.info(f"WeChat[{self.account_id}] voice reply to {msg.from_user}")
             except Exception as e:
                 logger.error(f"WeChat voice handler: {e}")
 
@@ -604,7 +669,7 @@ class WeChatAdapter(BaseAdapter):
         # 1. 下载图片（存到 attachments 下，WebUI 通过 /attachments 静态展示）
         image_dir = DATA_DIR / "attachments" / "wechat"
         image_dir.mkdir(parents=True, exist_ok=True)
-        image_path = str(image_dir / f"{raw_user}_{msg.message_id}.jpg")
+        image_path = _safe_attachment_path(image_dir, raw_user, msg.message_id, ".jpg")
 
         try:
             loop = asyncio.get_running_loop()
@@ -630,79 +695,56 @@ class WeChatAdapter(BaseAdapter):
                 pass
             return
 
-        # 多模态主模型直接处理图片，不进入图片+文字等待；后续文字是独立消息。
-        try:
-            from core.multimodal.vision import VisionManager
-            from core.config import load_vision_config
-            vm = VisionManager(main_model=self._main_model, vision_config=load_vision_config())
-            if vm.main_is_multimodal:
-                vision_result = await vm.process(
-                    image_path,
-                    "请自然地回应这张图片，先描述你看到的重点，再说说你的感受。",
-                )
-                await self._send_segmented(asyncio.get_running_loop(), msg, vision_result)
-                return
-        except Exception as e:
-            logger.error(f"WeChat direct multimodal processing failed: {e}")
-            try:
-                await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: msg.reply_text("图片识别失败了~")
-                )
-            except Exception:
-                pass
-            return
-
-        # 文本主模型：立刻启动视觉识别（不等文字），文字通过 _on_inbound_message 注入
+        # 统一交由 core/app.py 的 _handler → ChatPipeline / app.vision_manager
+        # 进行单次视觉路由（尊重 image_mode 与人设语音），不在适配器层重复调用视觉模型。
         text_event = asyncio.Event()
         text_buffer = [""]
 
         if not hasattr(self, '_pending_vision'):
             self._pending_vision = {}
-        self._pending_vision[raw_user] = {
+        # 若该用户已有等待配文的上一张图片，立即放行上一张，避免被新图覆盖丢失
+        previous = self._pending_vision.get(raw_user)
+        if previous is not None:
+            previous["text_event"].set()
+
+        entry = {
             "image_path": image_path,
             "text_event": text_event,
             "text_buffer": text_buffer,
             "raw_msg": msg,
         }
+        self._pending_vision[raw_user] = entry
 
-        async def _do_vision():
+        wait_seconds = float(getattr(self, "_image_text_wait", 2.0))
+
+        async def _dispatch_image():
             try:
-                vision_result = await self._call_vision(image_path)
-                # 等文字到达，最多 30s
-                try:
-                    await asyncio.wait_for(text_event.wait(), timeout=30.0)
-                    combined_text = text_buffer[0]
-                except asyncio.TimeoutError:
-                    combined_text = ""
-                await self._process_image_with_text(msg, image_path, combined_text, vision_result)
+                if wait_seconds > 0:
+                    try:
+                        await asyncio.wait_for(text_event.wait(), timeout=wait_seconds)
+                        combined_text = text_buffer[0]
+                    except asyncio.TimeoutError:
+                        combined_text = ""
+                else:
+                    combined_text = text_buffer[0] if text_event.is_set() else ""
+                if self._pending_vision.get(raw_user) is entry:
+                    self._pending_vision.pop(raw_user, None)
+                await self._process_image_with_text(msg, image_path, combined_text)
             except Exception as e:
-                logger.error(f"WeChat vision processing failed: {e}")
+                logger.error(f"WeChat image dispatch failed: {e}")
                 try:
                     await asyncio.get_running_loop().run_in_executor(
                         None, lambda: msg.reply_text("图片识别失败了~"))
                 except Exception:
                     pass
             finally:
-                self._pending_vision.pop(raw_user, None)
+                if self._pending_vision.get(raw_user) is entry:
+                    self._pending_vision.pop(raw_user, None)
 
-        task = asyncio.create_task(_do_vision())
+        task = asyncio.create_task(_dispatch_image())
         task.add_done_callback(
-            lambda t: logger.error(f"WeChat vision task crashed: {t.exception()}") if t.exception() else None
+            lambda t: logger.error(f"WeChat image task crashed: {t.exception()}") if not t.cancelled() and t.exception() else None
         )
-
-    async def _call_vision(self, image_path: str) -> str:
-        """调用视觉模型获取纯事实描述"""
-        try:
-            from core.multimodal.vision import VisionManager
-            from core.config import load_vision_config
-            vision_config = load_vision_config()
-            if vision_config.get("model_name"):
-                vm = VisionManager(main_model=self._main_model, vision_config=vision_config)
-                prompt = "请客观描述图片内容：画面里有什么、什么场景、什么细节。只描述事实。"
-                return await vm.process(image_path, prompt)
-        except Exception as e:
-            logger.error(f"Vision call failed: {e}")
-        return "[图片描述失败]"
 
     async def _process_image_with_text(self, msg, image_path: str, text: str,
                                         vision_result: str = "") -> None:

@@ -82,7 +82,12 @@ def register(routes, app_components):
 
     @routes.post("/api/moments")
     async def publish_moment(request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求格式不正确"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "请求格式不正确"}, status=400)
         text = (body.get("text") or "").strip()
         author = (body.get("author") or "").strip() or "user"
         if not text:
@@ -142,7 +147,12 @@ def register(routes, app_components):
     @routes.post("/api/moments/{moment_id}/replies")
     async def post_reply(request):
         mid = request.match_info["moment_id"]
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求格式不正确"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "请求格式不正确"}, status=400)
         text = (body.get("text") or "").strip()
         reply_to = body.get("reply_to") or None
         if not text:

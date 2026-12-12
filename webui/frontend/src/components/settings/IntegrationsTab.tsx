@@ -50,6 +50,16 @@ export function IntegrationsTab() {
     setQrModal({ id: accId, status: '正在获取登录二维码…' });
     const es = new EventSource(wechatApi.qrcodeUrl(accId));
     qrEsRef.current = es;
+    let finished = false;
+
+    const closeStream = () => {
+      finished = true;
+      es.close();
+      if (qrEsRef.current === es) {
+        qrEsRef.current = null;
+      }
+    };
+
     es.addEventListener('qrcode', (e) => {
       try {
         const d = JSON.parse((e as MessageEvent).data);
@@ -63,6 +73,7 @@ export function IntegrationsTab() {
       } catch { /* ignore */ }
     });
     es.addEventListener('done', (e) => {
+      closeStream();
       try {
         const d = JSON.parse((e as MessageEvent).data);
         if (d.ok) {
@@ -73,8 +84,14 @@ export function IntegrationsTab() {
           setQrModal((prev) => prev && { ...prev, status: d.error || '登录失败' });
         }
       } catch { /* ignore */ }
-      es.close();
     });
+    es.onerror = () => {
+      if (finished) return;
+      closeStream();
+      const errMsg = '二维码连接失败（可能已有扫码任务进行中或账号未配置），请稍后重试';
+      setQrModal((prev) => (prev ? { ...prev, status: errMsg } : null));
+      notify(errMsg, 'error');
+    };
   };
 
   const handleAddMcp = async () => {
@@ -143,6 +160,7 @@ export function IntegrationsTab() {
               type="button"
               onClick={() => {
                 qrEsRef.current?.close();
+                qrEsRef.current = null;
                 setQrModal(null);
               }}
               className="mt-1 rounded-[8px] border border-[var(--c-border)] px-3 py-1 text-[12px]"

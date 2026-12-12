@@ -17,6 +17,97 @@ if TYPE_CHECKING:
 # 格式：【工具调用：工具名(参数名="值", 参数名2="值2")】
 _TOOL_CALL_PATTERN = re.compile(r'【工具调用：(\w+)\(([^)]*)\)】')
 MAX_TOOL_OUTPUT_CHARS = 4000
+_TOOL_SYNTAX_MARKERS = ("```tool", "【工具调用：", "/call")
+
+
+class _ToolCallTokenBuffer:
+    """流式 token 缓冲/过滤器：防止文本降级工具调用语法泄漏到前端 on_token。
+
+    正常文本（不含 `` ` `` / ``【`` / ``/`` 工具前缀）会零延迟透传；
+    一旦命中工具语法前缀则暂存缓冲区，确认是完整工具调用后剥离丢弃，
+    不是工具调用时立即原样放行。
+    """
+
+    def __init__(self, on_token):
+        self._on_token = on_token
+        self._buf: str = ""
+        self._in_tool: str | None = None
+
+    def _emit(self, text: str) -> None:
+        if text and self._on_token is not None:
+            self._on_token(text)
+
+    @staticmethod
+    def _find_candidate(text: str) -> int:
+        for idx, ch in enumerate(text):
+            if ch not in ("`", "【", "/"):
+                continue
+            tail = text[idx:]
+            for marker in _TOOL_SYNTAX_MARKERS:
+                if tail.startswith(marker) or marker.startswith(tail):
+                    return idx
+        return -1
+
+    def feed(self, token: str) -> None:
+        if not token:
+            return
+        self._buf += token
+        while self._buf:
+            if self._in_tool is None:
+                idx = self._find_candidate(self._buf)
+                if idx == -1:
+                    self._emit(self._buf)
+                    self._buf = ""
+                    return
+                if idx > 0:
+                    self._emit(self._buf[:idx])
+                    self._buf = self._buf[idx:]
+                if self._buf.startswith("```tool"):
+                    self._in_tool = "fenced"
+                    continue
+                if self._buf.startswith("【工具调用："):
+                    self._in_tool = "bracket"
+                    continue
+                if self._buf.startswith("/call"):
+                    if len(self._buf) == 5:
+                        return
+                    if self._buf[5].isspace():
+                        self._in_tool = "slash"
+                        continue
+                    self._emit(self._buf[0])
+                    self._buf = self._buf[1:]
+                    continue
+                # 严格前缀（如 "【工具" / "``" / "/ca"），等待更多 token
+                return
+
+            if self._in_tool == "fenced":
+                end_idx = self._buf.find("```", 7)
+                if end_idx == -1:
+                    return
+                self._buf = self._buf[end_idx + 3:]
+                self._in_tool = None
+            elif self._in_tool == "bracket":
+                end_idx = self._buf.find("】", 6)
+                if end_idx == -1:
+                    return
+                self._buf = self._buf[end_idx + 1:]
+                self._in_tool = None
+            elif self._in_tool == "slash":
+                nl = self._buf.find("\n")
+                if nl == -1:
+                    return
+                self._buf = self._buf[nl:]
+                self._in_tool = None
+
+    def finish(self, *, had_tool_call: bool) -> None:
+        if had_tool_call:
+            self._buf = ""
+            self._in_tool = None
+            return
+        if self._buf:
+            self._emit(self._buf)
+            self._buf = ""
+        self._in_tool = None
 
 
 def _bounded_tool_output(output: object) -> str:
@@ -203,16 +294,17 @@ async def call_llm_with_tools(
 
     if not has_local and not has_mcp:
         return await pipeline._llm_call(
-            messages, system_prompt, on_token, max_tokens=max_tokens,
+            messages, system_prompt, on_token, on_event=on_event, max_tokens=max_tokens,
         )
 
     schemas = build_tool_schemas(tool_registry, mcp_manager)
     native_response = None
     native_calls: list[dict] = []
+    native_buf = _ToolCallTokenBuffer(on_token) if on_token is not None else None
     if schemas and hasattr(pipeline, "_llm_call_response"):
         try:
             response_kwargs = {
-                "on_token": on_token,
+                "on_token": native_buf.feed if native_buf is not None else None,
                 "tools": schemas,
             }
             if on_event is not None:
@@ -231,8 +323,12 @@ async def call_llm_with_tools(
         # Some providers accept the tools argument but still emit the legacy
         # text form. Preserve that fallback instead of treating it as a reply.
         text_fallback_calls = parse_tool_call(native_response.content)
+        if native_buf is not None:
+            native_buf.finish(had_tool_call=bool(text_fallback_calls))
         if not text_fallback_calls:
             return native_response.content
+    elif native_response is not None and native_buf is not None:
+        native_buf.finish(had_tool_call=bool(native_calls))
 
     if native_calls:
         native_call = native_calls[0]
@@ -243,10 +339,17 @@ async def call_llm_with_tools(
         reply = native_response.content
         tool_name, params = text_fallback_calls[0]
     else:
+        fallback_buf = _ToolCallTokenBuffer(on_token) if on_token is not None else None
         reply = await pipeline._llm_call(
-            messages, system_prompt, on_token, max_tokens=max_tokens,
+            messages,
+            system_prompt,
+            fallback_buf.feed if fallback_buf is not None else None,
+            on_event=on_event,
+            max_tokens=max_tokens,
         )
         tool_calls = parse_tool_call(reply)
+        if fallback_buf is not None:
+            fallback_buf.finish(had_tool_call=bool(tool_calls))
         if not tool_calls:
             return reply
         tool_name, params = tool_calls[0]
@@ -316,5 +419,9 @@ async def call_llm_with_tools(
         {"role": "system", "content": tool_feedback},
     ]
     return await pipeline._llm_call(
-        follow_up_messages, system_prompt, on_token=None, max_tokens=max_tokens,
+        follow_up_messages,
+        system_prompt,
+        on_token=on_token,
+        on_event=on_event,
+        max_tokens=max_tokens,
     )

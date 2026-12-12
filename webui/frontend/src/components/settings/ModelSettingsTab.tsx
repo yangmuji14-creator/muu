@@ -107,17 +107,20 @@ export function ModelSettingsTab() {
   };
 
   const handleTest = async () => {
-    if (!form.base_url.trim() || !form.api_key.trim() || !form.model_name.trim()) {
+    const baseUrl = form.base_url.trim().replace(/\/+$/, '');
+    const apiKey = form.api_key.trim();
+    const modelName = form.model_name.trim();
+    if (!baseUrl || !apiKey || !modelName) {
       notify('请完整填写地址、模型名与 API Key', 'error');
       return;
     }
     setTesting(true);
     setTestResult(null);
     const r = await bootstrapApi.test({
-      provider: form.provider || form.key || 'openai',
-      base_url: form.base_url.trim(),
-      api_key: form.api_key.trim(),
-      model_name: form.model_name.trim(),
+      provider: form.provider.trim() || (selectedPresetKey !== 'custom' ? selectedPresetKey : 'openai'),
+      base_url: baseUrl,
+      api_key: apiKey,
+      model_name: modelName,
     });
     setTesting(false);
     setTestResult({
@@ -145,7 +148,11 @@ export function ModelSettingsTab() {
       setAddingOpen(false);
       applyPreset(null);
       await loadAll();
-      notify('模型提供商已添加并激活', 'success');
+      const needsRestart = Boolean(r.data?.restart_required || r.data?.requires_restart);
+      notify(
+        needsRestart ? '模型提供商已保存（需重启生效）' : '模型提供商已添加并激活',
+        needsRestart ? 'info' : 'success',
+      );
     } else {
       notify(r.error || '添加失败', 'error');
     }
@@ -155,7 +162,17 @@ export function ModelSettingsTab() {
     const r = await modelApi.set(key);
     if (r.ok) {
       await loadAll();
-      notify(`默认模型已切换为 ${key}`, 'success');
+      const needsRestart = Boolean(
+        r.data?.requires_restart ||
+          r.data?.restart_required ||
+          r.data?.hot_switched === false,
+      );
+      const msg =
+        r.data?.message ||
+        (needsRestart
+          ? `默认模型已切换为 ${key}（需重启生效）`
+          : `默认模型已切换为 ${key}，立即生效`);
+      notify(msg, needsRestart ? 'info' : 'success');
     } else {
       notify(r.error || '切换失败', 'error');
     }

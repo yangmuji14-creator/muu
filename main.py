@@ -46,9 +46,8 @@ if venv_site.exists() and str(venv_site) not in sys.path:
 def _ensure_venv():
     """检测并使用 .venv 虚拟环境（如有）。
 
-    必须在 import dotenv/loguru 等第三方依赖之前调用，
-    否则系统 Python 加载 main.py 时会因找不到依赖而崩溃，
-    永远到不了 main() 里的 _ensure_venv() 调用。
+    仅在作为脚本直接执行（__name__ == "__main__"）时调用，避免
+    import main（例如 pytest 收集阶段）触发 sys.argv 重执行。
 
     注意：Windows 上 os.execv 行为与 Unix 不同 —— 它会 spawn 新进程
     然后让原进程退出，导致 cmd 提示符立刻回来、新进程的 stdin 与
@@ -85,7 +84,8 @@ def _ensure_venv():
         os.execv(str(venv_python), [str(venv_python)] + sys.argv)
 
 
-_ensure_venv()
+if __name__ == "__main__":
+    _ensure_venv()
 
 from dotenv import load_dotenv
 from loguru import logger

@@ -15,6 +15,7 @@ from typing import Any
 # file during import. The application already loads its exact runtime .env,
 # so disable that implicit search to keep portable bundles isolated.
 os.environ.setdefault("LITELLM_MODE", "PRODUCTION")
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import litellm
 from loguru import logger
 from core.runtime import runtime_metrics
@@ -186,13 +187,15 @@ class BaseLLM(ABC):
 
         async def _do_call():
             started = monotonic()
+            attempt_kwargs = dict(kwargs)
+            common_kwargs = self._litellm_kwargs(attempt_kwargs)
             response = await litellm.acompletion(
                 model=model_id,
                 messages=full_messages,
                 api_key=self._resolve_api_key(model_id),
                 base_url=self.base_url,
-                **self._litellm_kwargs(kwargs),
-                **kwargs,  # 用户自定义覆盖参数
+                **common_kwargs,
+                **attempt_kwargs,  # 用户自定义覆盖参数
             )
 
             message = response.choices[0].message
@@ -281,24 +284,30 @@ class BaseLLM(ABC):
         for attempt in range(self.max_retries + 1):
             started = monotonic()
             try:
-                # 每次调用重新读 env
+                # 每次调用重新读 env，并拷贝 kwargs 防止重试时覆盖参数被 pop 丢弃
+                attempt_kwargs = dict(kwargs)
+                common_kwargs = self._litellm_kwargs(attempt_kwargs)
                 response = await litellm.acompletion(
                     model=model_id,
                     messages=full_messages,
                     api_key=self._resolve_api_key(model_id),
                     base_url=self.base_url,
                     stream=True,
-                    **self._litellm_kwargs(kwargs),
-                    **kwargs,
+                    **common_kwargs,
+                    **attempt_kwargs,
                 )
 
                 async for chunk in response:
-                    delta = chunk.choices[0].delta
-                    if delta.content:
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    content = getattr(delta, "content", None) if delta is not None else None
+                    if content:
                         if first_token_ms is None:
                             first_token_ms = (monotonic() - started) * 1000
                         yielded_any = True
-                        yield delta.content
+                        yield content
                 runtime_metrics.record(
                     "llm.stream", (monotonic() - started) * 1000,
                     first_token_ms=first_token_ms,
@@ -339,42 +348,72 @@ class BaseLLM(ABC):
         started = monotonic()
         first_token_ms: float | None = None
         usage: dict[str, int] = {}
-        request_kwargs = dict(kwargs)
-        added_usage_option = "stream_options" not in request_kwargs
-        if added_usage_option:
-            request_kwargs["stream_options"] = {"include_usage": True}
-        try:
-            common_kwargs = self._litellm_kwargs(request_kwargs)
-            response = await litellm.acompletion(
+        added_usage_option = "stream_options" not in kwargs
+
+        async def _open_stream(use_stream_options: bool):
+            req_kwargs = dict(kwargs)
+            if use_stream_options:
+                req_kwargs["stream_options"] = {"include_usage": True}
+            common_kwargs = self._litellm_kwargs(req_kwargs)
+            return await litellm.acompletion(
                 model=model_id,
                 messages=full_messages,
                 api_key=self._resolve_api_key(model_id),
                 base_url=self.base_url,
                 stream=True,
                 **common_kwargs,
-                **request_kwargs,
+                **req_kwargs,
             )
-        except Exception:
-            if not added_usage_option:
-                runtime_metrics.record("llm.stream", 0, success=False)
-                raise
-            # Older OpenAI-compatible servers reject stream_options. Retry
-            # once without it before exposing an error to the caller.
-            fallback_kwargs = dict(kwargs)
-            common_kwargs = self._litellm_kwargs(fallback_kwargs)
+
+        response = None
+        last_error: Exception | None = None
+        use_usage_option = added_usage_option
+        for attempt in range(self.max_retries + 1):
             try:
-                response = await litellm.acompletion(
-                    model=model_id,
-                    messages=full_messages,
-                    api_key=self._resolve_api_key(model_id),
-                    base_url=self.base_url,
-                    stream=True,
-                    **common_kwargs,
-                    **fallback_kwargs,
-                )
-            except Exception:
-                runtime_metrics.record("llm.stream", 0, success=False)
-                raise
+                response = await _open_stream(use_usage_option)
+                break
+            except Exception as exc:
+                last_error = exc
+                if self._is_retryable(exc):
+                    if attempt < self.max_retries:
+                        base_delay = 1.0 * (2 ** attempt)
+                        jitter = random.uniform(0, base_delay * 0.5)
+                        delay = base_delay + jitter
+                        logger.warning(
+                            f"stream_events({model_id}) failed (attempt {attempt + 1}/{self.max_retries + 1}): {exc}. "
+                            f"Retrying in {delay:.1f}s..."
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    runtime_metrics.record("llm.stream", 0, success=False)
+                    raise
+                if not use_usage_option:
+                    runtime_metrics.record("llm.stream", 0, success=False)
+                    raise
+                # Older OpenAI-compatible servers reject stream_options. Retry
+                # once without it before exposing an error to the caller.
+                use_usage_option = False
+                try:
+                    response = await _open_stream(False)
+                    break
+                except Exception as fallback_exc:
+                    last_error = fallback_exc
+                    if attempt < self.max_retries and self._is_retryable(fallback_exc):
+                        base_delay = 1.0 * (2 ** attempt)
+                        jitter = random.uniform(0, base_delay * 0.5)
+                        delay = base_delay + jitter
+                        logger.warning(
+                            f"stream_events({model_id}) fallback failed (attempt {attempt + 1}/{self.max_retries + 1}): {fallback_exc}. "
+                            f"Retrying in {delay:.1f}s..."
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    runtime_metrics.record("llm.stream", 0, success=False)
+                    raise
+        if response is None:
+            runtime_metrics.record("llm.stream", 0, success=False)
+            assert last_error is not None
+            raise last_error
         pending_calls: dict[int, dict[str, str]] = {}
         async for chunk in response:
             choices = getattr(chunk, "choices", None) or []
