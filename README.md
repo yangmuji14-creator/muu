@@ -11,8 +11,8 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-663399)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.0-255C8C)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-2745%20passed-3FB950)](tests/)
+[![Version](https://img.shields.io/badge/version-0.3.1-255C8C)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-2862%20passed-3FB950)](tests/)
 
 [快速开始](#-快速开始) · [界面预览](#-界面预览) · [记忆系统](#-记忆系统) · [功能矩阵](#-能力一览) · [更新日志](CHANGELOG.md)
 
@@ -111,7 +111,7 @@
 
 ### 方式一：Windows 离线开箱即用包（推荐，免装环境）
 
-从 [GitHub Releases](https://github.com/yangmuji14-creator/muu/releases) 下载最新版 **`muu-0.3.0-win64-portable.zip`**，完整解压后直接双击运行：
+从 [GitHub Releases](https://github.com/yangmuji14-creator/muu/releases) 下载最新版 **`muu-0.3.1-win64-portable.zip`**，完整解压后直接双击运行：
 
 - **Windows**：双击 `Run.bat`
 

@@ -3,6 +3,31 @@
 所有对用户可见的重要变更都会记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本。
 
+## [0.3.1] — 2026-12-20
+
+这是一次扎实的稳定性修复与架构解耦版本（Phase 1 + Phase 2）：一方面集中清掉了安全、存储、LLM、微信、WebUI 与前端的 P0/P1/P2 边界缺陷；另一方面将长期膨胀的记忆、模型配置、适配器、WebUI 存储与前端状态拆解为清晰独立的模块，并修掉因果记忆召回被相对闸门误杀的问题。
+
+### 修复 · 稳定性、安全与兼容性（Phase 1）
+
+- **Windows 复合作用域文件名兼容**：对 `web::` 等复合 `user_id` 文件名做安全清洗，修复 Windows 下的路径异常（`core/utils.py`、`identity`、`life_summary`）。
+- **核心引擎与 SQLite 存储**：修复 `core/llm/base.py` 冷启动环境变量、重试参数透传与空 `choices` 防护；统一 `core/storage/{db,backup}.py` 连接管理、事务保存点（SAVEPOINT）、备份锁超时处理与线程安全，消除多处连接泄漏；补齐 `PersonalityEngine` 与 `RelationshipEventStorage` 建表临时连接关闭。
+- **对话流水线与工具调用**：修复 `event_bus` `memory_user_id` 传递、摘要消费计数、斜杠命令回滚、回退工具语法流式剥离与去重等待取消保护。
+- **WebUI 安全与路由**：加固 CSRF、路由鉴权、异常输入（非法 JSON 等）校验、模型切换热同步与 MCP 断开清理；修复前端对话流、设置面板、记忆视图与人设页多处交互缺陷。
+- **微信适配器与 CLI**：加固微信附件路径清洗、防抖队列、登出/删号时的 `.sync` 游标与适配器清理，以及扫码登录主模型注入。
+- **因果记忆召回被相对闸门误杀**：`core/memory/retriever.py` 中经 `CausalLinker` 因果加权且通过绝对下限的记忆现在可以绕过相对相似度截断（`RELATIVE_SIMILARITY_RATIO = 0.9`），避免主结果相似度为 `1.0` 时把前因记忆整条过滤掉。
+
+### 重构 · 架构解耦（Phase 2）
+
+- **记忆子系统模块化**：从 `MemoryManager` / `life_summary.py` 拆出 `core/memory/{constants,retriever,maintenance,life_summary_models,life_summary_storage}.py`，保持零循环导入。
+- **模型配置与多模态下沉**：新增 `core/llm/{config_service,provider_models}.py` 与 `core/multimodal/tts.py`，消除 `adapters` / `core` 对 `webui` 的反向依赖，保留兼容 re-export shim。
+- **适配器与 CLI 拆分**：拆出 `adapters/{segmenter,wechat_auth,cli_runner}.py`，精简 `adapters/wechat.py` 与 `adapters/debounce.py`。
+- **WebUI 存储层与前端状态拆分**：新增 `webui/stores/{common,mcp_config,moments_store,settings_store,state_scope,tts_store,wechat_accounts}.py`；前端拆出 `SessionContext`、`UIContext`、`useChatStream`、`useMessageDebounce` 与 `ErrorBoundary`，配置 Vite 分包并引入 Vitest 单测。
+
+### 工程与测试
+
+- 新增 Phase 1 / Phase 2 后端回归测试与前端 Vitest 用例；同步修复拆分后 8 处旧测试导入/mock 路径。
+- 全量测试 2745 → **2862 passed**。
+
 ## [0.3.0] — 2026-11-27
 
 `v0.2.0` 把情绪、记忆与主动消息接回了主链路，这个版本把剩下的两块短板补齐：一方面让记忆从孤立句子变成能串联前因后果的认知网络，并用动态闸门取代写死的 `0.35` 下限；另一方面将网页端彻底推倒重做为轻盈顺手的 **React 19** 桌面界面，同时补齐了内置嵌入式 Python 3.12 的 Windows 独立离线开箱包。

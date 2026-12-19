@@ -23,17 +23,19 @@ from webui.routes import (
     bootstrap as bootstrap_routes,
     chat as chat_routes,
     mcp as mcp_routes,
-    mcp_config,
     memory as memory_routes,
     model as model_routes,
     moments as moments_routes,
-    moments_store,
     persona as persona_routes,
     plugins as plugins_routes,
-    settings_store,
     system as system_routes,
-    tts_store,
     voice as voice_routes,
+)
+from webui.stores import (
+    mcp_config,
+    moments_store,
+    settings_store,
+    tts_store,
 )
 from webui.tts import TTSManager, TTSProvider, TTSStore, _speech_url
 

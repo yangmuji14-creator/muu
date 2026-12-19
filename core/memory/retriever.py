@@ -330,6 +330,7 @@ class MemoryRetriever:
             valid_pairs.append((mem, sim))
 
         # 可选阶段：因果链加权（当 memory_use_causal_linker 启用时）
+        causal_boosted_ids: set[str] = set()
         if (
             valid_pairs
             and query
@@ -352,6 +353,11 @@ class MemoryRetriever:
                     query_content=query,
                     original_scores=orig_scores,
                 )
+                causal_boosted_ids = {
+                    mem_id
+                    for mem_id, orig_sim in orig_scores.items()
+                    if float(boosted.get(mem_id, orig_sim)) > orig_sim
+                }
                 valid_pairs = [
                     (mem, float(boosted.get(mem.id, sim)))
                     for mem, sim in valid_pairs
@@ -378,7 +384,11 @@ class MemoryRetriever:
             scored.append((final, sim, mem))
 
         selected = self.select_by_gate(
-            scored, limit, query, relative_ratio=eff_rel_ratio
+            scored,
+            limit,
+            query,
+            relative_ratio=eff_rel_ratio,
+            bypass_relative_ids=causal_boosted_ids,
         )
         if user_id:
             self.touch_selected(user_id, selected)
@@ -391,6 +401,7 @@ class MemoryRetriever:
         query: str,
         *,
         relative_ratio: float | None = None,
+        bypass_relative_ids: set[str] | None = None,
     ) -> list[Memory]:
         """相对闸门 + 内容去重，选出最终注入 prompt 的记忆。"""
         if not scored:
@@ -404,11 +415,16 @@ class MemoryRetriever:
         top_sim = max(sim for _, sim, _ in scored)
         relative_cut = top_sim * ratio
         query_tokens = keyword_tokens(query)
+        bypass_ids = bypass_relative_ids or set()
 
         selected: list[Memory] = []
         seen_contents: set[str] = set()
         for _final, sim, mem in scored:
-            if sim < relative_cut and not (query_tokens & keyword_tokens(mem.content)):
+            if (
+                sim < relative_cut
+                and mem.id not in bypass_ids
+                and not (query_tokens & keyword_tokens(mem.content))
+            ):
                 continue
             fingerprint = mem.content[:10]
             if fingerprint in seen_contents:

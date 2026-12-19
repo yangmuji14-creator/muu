@@ -33,9 +33,9 @@ from core.chat.scope_registry import ScopeExecutionRegistry
 from core.memory.life_summary import LifeSummaryEngine
 from core.multimodal.vision import VisionManager
 from core.proactive import ProactiveMessenger
-from webui.routes import settings_store as ss
 from webui.routes import wechat as wechat_route_mod
-from webui.routes import wechat_accounts as wa
+from webui.stores import settings_store as ss
+from webui.stores import wechat_accounts as wa
 from webui.server import _make_app
 
 
@@ -931,7 +931,7 @@ class TestChatHandlerFixes:
             await asyncio.sleep(0.02)
             raise RuntimeError("llm failed")
 
-        monkeypatch.setattr("core.chat.handler.spinner_task", fake_spinner)
+        monkeypatch.setattr("core.chat.display.spinner_task", fake_spinner)
         handler.pipeline.process = failing_process
 
         with pytest.raises(RuntimeError, match="llm failed"):
