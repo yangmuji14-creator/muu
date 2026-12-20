@@ -10,7 +10,7 @@ import {
   Waveform,
   X,
 } from '@phosphor-icons/react';
-import { SettingsTabKey, useApp } from '../../store/AppContext';
+import { SettingsTabKey, useUI } from '../../store/UIContext';
 import { AppearanceSettingsTab } from './AppearanceSettingsTab';
 import { IntegrationsTab } from './IntegrationsTab';
 import { ModelSettingsTab } from './ModelSettingsTab';
@@ -33,7 +33,7 @@ const SETTINGS_TABS: Array<{
 ];
 
 export function SettingsModal() {
-  const { settingsOpen, settingsTab, openSettings, closeSettings } = useApp();
+  const { settingsOpen, settingsTab, openSettings, closeSettings } = useUI();
 
   return (
     <Dialog.Root

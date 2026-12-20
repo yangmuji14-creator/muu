@@ -4,17 +4,76 @@
 还要加载「昨天下雨了 → 今天感冒」这样的因果链。
 
 实现思路：
-  1. 候选记忆中查找时间/事件关联
-  2. 识别"前因"和"后果"
-  3. 因果链作为一个单元加载到上下文
+  1. 显式领域因果词对匹配（如「下雨 → 感冒」「熬夜 → 疲劳」）
+  2. 因果连接词启发式（如「因为」「导致」「所以」）必须同时满足
+     「去除停用词后存在有意义的关键词/实体重叠」，避免无关对话因出现
+     泛用连接词或时间相近而被过度关联
+  3. 结合时间窗口做方向校验与衰减
 """
 
+from __future__ import annotations
+
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from loguru import logger
 
 from .models import parse_datetime
+
+# 用于因果关联过滤的高频停用词与连接词（不代表共享实体或事件）
+_CAUSAL_STOP_WORDS: frozenset[str] = frozenset({
+    # 因果与转折连接词
+    "因为", "所以", "导致", "由于", "因此", "不过", "但是", "然而", "而且", "然后",
+    "虽然", "如果", "只要", "于是", "结果",
+    # 泛用时间与代词
+    "今天", "昨天", "明天", "最近", "刚才", "现在", "以前", "以后", "时候", "一直",
+    "我们", "你们", "他们", "她们", "自己", "大家", "别人", "这个", "那个", "这些",
+    "那些", "这里", "那里", "什么", "怎么", "为什么",
+    # 泛用虚词/动词/程度词
+    "真的", "觉得", "感觉", "就是", "一个", "一下", "一点", "有点", "非常", "比较",
+    "特别", "已经", "没有", "不是", "可以", "应该", "需要", "还是", "或者", "可能",
+    "好像", "大概", "事情", "东西", "问题", "起来", "出来", "下来", "进去", "过去",
+    # 英文停用词
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+    "was", "were", "are", "not", "but", "because", "so", "then", "very", "just",
+    "today", "yesterday", "tomorrow", "about", "into", "over", "after", "before",
+})
+
+# 按长度降序编译停用词剥离正则，防止切出跨停用词的伪中文 2-gram
+_CJK_STOP_RE = re.compile(
+    "|".join(
+        re.escape(w)
+        for w in sorted(
+            (w for w in _CAUSAL_STOP_WORDS if any("\u4e00" <= ch <= "\u9fff" for ch in w)),
+            key=len,
+            reverse=True,
+        )
+    )
+)
+_MEANINGFUL_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[a-zA-Z]{2,}|\d+", re.UNICODE)
+_CJK_CHUNK_RE = re.compile(r"[\u4e00-\u9fff]+", re.UNICODE)
+
+
+def _extract_meaningful_tokens(text: str) -> set[str]:
+    """提取去除泛用停用词后的有意义关键词/实体 token。"""
+    if not text:
+        return set()
+    cleaned = _CJK_STOP_RE.sub(" ", text)
+    tokens: set[str] = set()
+    for raw in _MEANINGFUL_TOKEN_RE.findall(cleaned):
+        lowered = raw.lower()
+        if lowered in _CAUSAL_STOP_WORDS:
+            continue
+        tokens.add(lowered)
+    for chunk in _CJK_CHUNK_RE.findall(cleaned):
+        if len(chunk) < 2:
+            continue
+        for i in range(len(chunk) - 1):
+            bigram = chunk[i : i + 2]
+            if bigram not in _CAUSAL_STOP_WORDS:
+                tokens.add(bigram)
+    return tokens
 
 
 @dataclass
@@ -52,8 +111,7 @@ class CausalLinker:
         query_content: str,
         candidate_memories: list[dict],
     ) -> list[CausalLink]:
-        """
-        在候选记忆中寻找与查询相关的因果链
+        """在候选记忆中寻找与查询相关的因果链。
 
         Args:
             query_memory_id: 查询的记忆 ID
@@ -67,7 +125,11 @@ class CausalLinker:
 
         for candidate in candidate_memories:
             candidate_id = candidate.get("id", "")
+            if candidate_id and candidate_id == query_memory_id:
+                continue
             candidate_content = candidate.get("content", "")
+            if not candidate_content or not query_content:
+                continue
             # 两种字段名都接受：内部调用多用 timestamp，Memory.to_dict 用 created_at
             candidate_time = parse_datetime(
                 candidate.get("timestamp") or candidate.get("created_at")
@@ -111,10 +173,15 @@ class CausalLinker:
         effect: str,
         forward: bool = True,
     ) -> float:
-        """计算两条记忆之间的因果确信度"""
+        """计算两条记忆之间的因果确信度。
+
+        - 显式因果关键词对直接赋权
+        - 因果连接词（「因为」/「导致」/「所以」等）必须与非停用词实体/关键词重叠同时成立，
+          防止无关对话仅因出现连接词或时间接近而产生误连
+        """
         confidence = 0.0
 
-        # 1. 关键词配对匹配
+        # 1. 显式领域因果关键词配对匹配
         for (cause_kw, effect_kw), base_conf in self._causal_keywords.items():
             if forward:
                 if cause_kw in cause and effect_kw in effect:
@@ -123,9 +190,19 @@ class CausalLinker:
                 if effect_kw in cause and cause_kw in effect:
                     confidence = max(confidence, base_conf * 0.8)
 
-        # 2. 情感语境匹配（简单启发式）
-        if "因为" in cause or "导致" in effect or "所以" in effect:
-            confidence = max(confidence, 0.6)
+        # 2. 因果连接词 + 实质性实体/关键词重叠（排除停用词噪声）
+        has_connective = (
+            "因为" in cause
+            or "由于" in cause
+            or "导致" in effect
+            or "所以" in effect
+            or "因此" in effect
+        )
+        if has_connective:
+            overlap = _extract_meaningful_tokens(cause) & _extract_meaningful_tokens(effect)
+            if overlap:
+                connective_conf = min(0.75, 0.58 + 0.04 * len(overlap))
+                confidence = max(confidence, connective_conf)
 
         if "不过" in effect or "但是" in effect:
             confidence *= 0.7  # 转折减弱因果
@@ -139,8 +216,7 @@ class CausalLinker:
         query_content: str,
         original_scores: dict[str, float],  # memory_id -> similarity_score
     ) -> dict[str, float]:
-        """
-        基于因果链增强排序得分
+        """基于因果链增强排序得分。
 
         Args:
             candidate_memories: 候选记忆
@@ -162,7 +238,7 @@ class CausalLinker:
                 boost = chain.confidence * 0.2
                 boosted_scores[chain.cause_memory_id] = min(
                     1.0,
-                    boosted_scores[chain.cause_memory_id] + boost
+                    boosted_scores[chain.cause_memory_id] + boost,
                 )
                 logger.debug(
                     f"Causal boost: {chain.cause_memory_id} "

@@ -9,11 +9,13 @@ import {
   SunHorizon,
   X,
 } from '@phosphor-icons/react';
-import { useApp } from '../store/AppContext';
+import { useSession } from '../store/SessionContext';
+import { useUI } from '../store/UIContext';
 import { friendlyTime } from '../lib/format';
 
 export function StateDrawer() {
-  const { stateDrawerOpen, setStateDrawerOpen, companionState, navigate } = useApp();
+  const { stateDrawerOpen, setStateDrawerOpen, navigate } = useUI();
+  const { companionState } = useSession();
 
   useEffect(() => {
     if (!stateDrawerOpen) return;

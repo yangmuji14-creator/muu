@@ -1,9 +1,9 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle, Info, WarningCircle } from '@phosphor-icons/react';
-import { useApp } from '../store/AppContext';
+import { useUI } from '../store/UIContext';
 
 export function Toast() {
-  const { toast } = useApp();
+  const { toast } = useUI();
 
   return (
     <div className="pointer-events-none fixed bottom-24 left-1/2 z-[80] -translate-x-1/2">

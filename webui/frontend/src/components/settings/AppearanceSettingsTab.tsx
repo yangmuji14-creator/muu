@@ -1,6 +1,6 @@
 import * as Switch from '@radix-ui/react-switch';
 import { CursorClick, MoonStars, SunDim, Wind } from '@phosphor-icons/react';
-import { useApp } from '../../store/AppContext';
+import { useUI } from '../../store/UIContext';
 
 export function AppearanceSettingsTab() {
   const {
@@ -10,7 +10,7 @@ export function AppearanceSettingsTab() {
     setCursorEnabled,
     welcomeGridEnabled,
     setWelcomeGridEnabled,
-  } = useApp();
+  } = useUI();
 
   return (
     <div className="space-y-5">

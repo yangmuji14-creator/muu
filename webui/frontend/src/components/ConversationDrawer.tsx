@@ -3,21 +3,24 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Check, PencilSimple, Plus, Trash, X } from '@phosphor-icons/react';
 import { deleteConversation, updateConversation } from '../api/chat';
 import { friendlyTime } from '../lib/format';
-import { useApp } from '../store/AppContext';
+import { useSession } from '../store/SessionContext';
+import { useUI } from '../store/UIContext';
 
 export function ConversationDrawer() {
   const {
     historyDrawerOpen,
     setHistoryDrawerOpen,
+    navigate,
+    confirm,
+    notify,
+  } = useUI();
+  const {
     conversations,
     activeConversationId,
     setActiveConversationId,
     reloadConversations,
     startNewConversation,
-    navigate,
-    confirm,
-    notify,
-  } = useApp();
+  } = useSession();
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');

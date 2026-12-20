@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from core.storage.db import open_db
+from core.storage.db import get_connection, get_db, get_db_path, open_db
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Union
@@ -71,20 +71,16 @@ class UnifiedAffectionStorage:
             else:
                 data_dir = Path(data_dir_or_conn)
                 data_dir.mkdir(parents=True, exist_ok=True)
-                from core.storage.db import get_db_path
                 self._db_path = str(get_db_path(data_dir))
-                conn = self._get_or_create_thread_conn()
-                conn.execute(CREATE_TABLE_SQL)
-                conn.commit()
+                with get_db(self._db_path) as conn:
+                    conn.execute(CREATE_TABLE_SQL)
 
     def _get_or_create_thread_conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None or getattr(conn, "_closed", False):
             assert self._db_path is not None
-            conn = open_db(self._db_path)
+            conn = get_connection(self._db_path)
             self._local.conn = conn
-            with self._lock:
-                self._connections.append(conn)
         return conn
 
     @property

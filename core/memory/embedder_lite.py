@@ -61,7 +61,7 @@ class LiteEmbedder(SentenceTransformerEmbedder):
 
     @staticmethod
     def _key(text: str) -> str:
-        return hashlib.md5(text.encode()).hexdigest()
+        return hashlib.md5(text.encode("utf-8")).hexdigest()
 
     def _cache_get(self, key: str) -> list[float] | None:
         with self._cache_lock:
@@ -69,7 +69,7 @@ class LiteEmbedder(SentenceTransformerEmbedder):
             if vec is not None:
                 self._query_cache.move_to_end(key)  # 真正的 LRU：命中刷新顺序
                 self._cache_hits += 1
-                return vec
+                return list(vec)
             self._cache_misses += 1
             return None
 
@@ -77,7 +77,7 @@ class LiteEmbedder(SentenceTransformerEmbedder):
         if self._cache_size <= 0:
             return
         with self._cache_lock:
-            self._query_cache[key] = vec
+            self._query_cache[key] = list(vec)
             self._query_cache.move_to_end(key)
             while len(self._query_cache) > self._cache_size:
                 self._query_cache.popitem(last=False)  # 淘汰最久未使用

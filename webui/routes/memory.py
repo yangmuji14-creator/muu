@@ -1,25 +1,14 @@
-"""记忆与状态路由域（模块化拆分，行为等价搬移）。"""
+"""记忆与状态路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import base64  # noqa: F401
-import html  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import asyncio
 
-from webui.routes.common import *  # noqa: F401,F403
+from aiohttp import web
+from loguru import logger
+
+from webui.stores.common import _MOOD_LABELS, _affection_stage
+from webui.stores.state_scope import _ConversationNotFound, _resolve_scoped_user_id
 
 
 def register(routes, app_components):
@@ -86,11 +75,7 @@ def register(routes, app_components):
     # 否则 aiohttp 会把 "status"/"search" 当成 memory_id 匹配掉。
     @routes.get("/api/memory/status")
     async def get_memory_status(_request):
-        """返回语义记忆的可用状态（嵌入模型是否加载、向量索引覆盖率）。
-
-        记忆系统最容易「看起来正常、实际残废」——嵌入模型加载不到时
-        召回会静默降级成关键词匹配，接口不报错。所以单独暴露状态。
-        """
+        """返回语义记忆的可用状态（嵌入模型是否加载、向量索引覆盖率）。"""
         memory_mgr = getattr(app_components, "memory_mgr", None)
         if memory_mgr is None:
             return web.json_response({"error": "memory subsystem unavailable"}, status=503)
@@ -142,11 +127,7 @@ def register(routes, app_components):
 
     @routes.post("/api/memory/reindex")
     async def reindex_memories(request):
-        """重建记忆向量索引（幂等）。
-
-        body: {"force": false, "conversation_id": "..."} —— 不传 conversation_id
-        时重建全部用户的索引。
-        """
+        """重建记忆向量索引（幂等）。"""
         memory_mgr = getattr(app_components, "memory_mgr", None)
         if memory_mgr is None:
             return web.json_response({"error": "memory subsystem unavailable"}, status=503)
@@ -223,9 +204,7 @@ def register(routes, app_components):
 
     @routes.delete("/api/memory/{memory_id}")
     async def delete_memory(request):
-        """删除一条重要度记忆（SQLite + 向量存储）。
-        user_id 解析与 GET /api/memory 保持一致：优先 conversation_id，
-        无则回退 WEB_USER_ID。大脑日记（life_summary）不在此路由范围内。"""
+        """删除一条重要度记忆（SQLite + 向量存储）。"""
         memory_mgr = getattr(app_components, "memory_mgr", None)
         if memory_mgr is None:
             return web.json_response(
@@ -344,11 +323,7 @@ def register(routes, app_components):
 
     @routes.get("/api/state")
     async def get_state(request):
-        """聚合当前会话的运行时状态：心情 / 亲密度 / 待跟进 / 记忆 / 日记。
-
-        供「内心面板」与「今天」两种布局使用。任一子系统不可用时该项降级为
-        null / 空数组，整体始终返回 200，避免前端因单点故障整块空白。
-        """
+        """聚合当前会话的运行时状态：心情 / 亲密度 / 待跟进 / 记忆 / 日记。"""
         try:
             try:
                 user_id, _conv, persona_id = _resolve_scoped_user_id(
@@ -414,12 +389,12 @@ def register(routes, app_components):
                     pending = open_loop.get_pending(user_id) or []
                     result["open_loops"] = [
                         {
-                            "id": l.id,
-                            "title": l.title,
-                            "category": getattr(l, "category", "") or "",
-                            "expected_date": getattr(l, "expected_date", "") or "",
+                            "id": item.id,
+                            "title": item.title,
+                            "category": getattr(item, "category", "") or "",
+                            "expected_date": getattr(item, "expected_date", "") or "",
                         }
-                        for l in pending[:8]
+                        for item in pending[:8]
                     ]
                 except Exception as e:
                     logger.warning(f"/api/state open_loop failed: {e}")
@@ -454,7 +429,6 @@ def register(routes, app_components):
                 except Exception as e:
                     logger.warning(f"/api/state diary failed: {e}")
 
-            # 内心独白 (Brain 的散文版输出, 本就是给人读的; 仅本地规则计算, 不调 LLM)
             brain = getattr(app_components, "brain", None)
             if brain is not None:
                 try:
@@ -469,4 +443,3 @@ def register(routes, app_components):
         except Exception as e:
             logger.error(f"WebUI get_state error: {e}")
             return web.json_response({"error": str(e)}, status=500)
-

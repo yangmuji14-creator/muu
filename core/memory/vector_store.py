@@ -7,9 +7,7 @@ embedding 以 numpy float32 数组的二进制形式存入 SQLite，
 检索时全量加载后用 numpy 矩阵运算算余弦相似度（500 条以内约 1-2ms）。
 """
 
-import json
 import sqlite3
-import threading
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -24,18 +22,20 @@ class VectorStore:
     def __init__(self, db_path: str | Path):
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._local = threading.local()
         self._init_db()
 
     # ---- 连接管理 ----
 
     @property
+    def db_path(self) -> Path:
+        """统一 SQLite 数据库文件路径。"""
+        return self._db_path
+
+    @property
     def _conn(self) -> sqlite3.Connection:
-        """线程级连接"""
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            from core.storage.db import open_db
-            self._local.conn = open_db(self._db_path)
-        return self._local.conn
+        """统一通过 ``core.storage.db.get_connection`` 获取线程级连接。"""
+        from core.storage.db import get_connection
+        return get_connection(self._db_path)
 
     def _init_db(self):
         """建表（线程安全）"""
@@ -160,14 +160,22 @@ class VectorStore:
         return results[:top_k]
 
     def close(self):
-        """关闭数据库连接，清理 WAL 文件"""
-        if hasattr(self._local, "conn") and self._local.conn:
+        """关闭当前线程的数据库连接并清理 WAL 文件"""
+        from core.storage import db as db_mod
+        connections = getattr(db_mod._local, "connections", None)
+        if not connections:
+            return
+        resolved = db_mod._resolve_db_key(self._db_path)
+        conn = connections.pop(resolved, None)
+        if conn is not None and not getattr(conn, "_closed", False):
             try:
-                self._local.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
                 pass
-            self._local.conn.close()
-            self._local.conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def list_all(self, user_id: str) -> list[dict]:
         """列出用户的所有向量记忆（不含 embedding 数据）"""

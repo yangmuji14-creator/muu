@@ -1,12 +1,12 @@
 import { useEffect, useRef } from 'react';
-import { useApp } from '../store/AppContext';
+import { useUI } from '../store/UIContext';
 
 /**
  * Pure zero-DOM-mutation Apple iPadOS adaptive pointer overlay.
  * Never overrides target element transform/transition or blocks native clicks/text carets.
  */
 export function AdaptiveCursor() {
-  const { cursorEnabled, theme } = useApp();
+  const { cursorEnabled, theme } = useUI();
   const pillRef = useRef<HTMLDivElement | null>(null);
 
   // Subtle edge gleam tracking on .glass-gleam containers

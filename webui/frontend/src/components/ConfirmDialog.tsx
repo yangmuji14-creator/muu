@@ -1,8 +1,8 @@
 import * as Dialog from '@radix-ui/react-dialog';
-import { useApp } from '../store/AppContext';
+import { useUI } from '../store/UIContext';
 
 export function ConfirmDialog() {
-  const { confirmRequest, resolveConfirm } = useApp();
+  const { confirmRequest, resolveConfirm } = useUI();
 
   return (
     <Dialog.Root

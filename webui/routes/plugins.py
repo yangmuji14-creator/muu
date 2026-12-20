@@ -1,23 +1,14 @@
-"""插件与贴纸路由域（模块化拆分，行为等价搬移）。"""
+"""插件与贴纸路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import uuid
+import zipfile
 
-from webui.routes.common import *  # noqa: F401,F403
+from aiohttp import web
+from loguru import logger
+
+from core.config import DATA_DIR
 
 MAX_STICKER_IMPORT_SIZE = 50 * 1024 * 1024  # 50MB
 
@@ -68,8 +59,6 @@ def register(routes, app_components):
             "mcp_count": len(mcp_tools),
             "mcp_status": mcp.get_status() if mcp is not None else None,
         })
-
-    # ---- TTS 语音回复（服务商 CRUD + 合成）----
 
     @routes.get("/api/stickers")
     async def list_stickers(_request):
@@ -123,4 +112,3 @@ def register(routes, app_components):
             return web.json_response({"error": str(exc)}, status=400)
         finally:
             temp_path.unlink(missing_ok=True)
-

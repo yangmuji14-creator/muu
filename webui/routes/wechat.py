@@ -1,25 +1,23 @@
-"""微信账号路由域（模块化拆分，行为等价搬移）。"""
+"""微信账号路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import base64  # noqa: F401
-import html  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import asyncio
+import json
 
-from webui.routes.common import *  # noqa: F401,F403
+from aiohttp import web
+from loguru import logger
+
+from core.config import DEFAULT_PERSONA_ID
+from webui.stores.wechat_accounts import (
+    _get_wechat_accounts_config,
+    _make_session_expired_callback,
+    _save_wechat_accounts_config,
+    _set_runtime_wechat_accounts,
+    _validate_wechat_account_id,
+    _wechat_credentials_path,
+    _wechat_login_locks,
+)
 
 
 def _remove_wechat_credential_files(account_id: str) -> None:
@@ -49,7 +47,6 @@ def register(routes, app_components):
                         adapter = adapter_manager.get("wechat", acc_id)
                         if adapter is not None:
                             adapter_running = True
-                            # WeChatAdapter.session_expired（watchdog 触发后置 True）
                             session_expired = getattr(adapter, "session_expired", False)
                     except Exception:
                         adapter_running = False
@@ -80,11 +77,7 @@ def register(routes, app_components):
 
     @routes.post("/api/wechat/accounts")
     async def create_wechat_account(request):
-        """新增微信账号配置。body: {id, persona_id?, enabled?, auto_start?}。
-
-        id 必须匹配 ^[a-zA-Z0-9_-]{3,32}$ 或为 "default"。
-        重复 id → 409；非法 id → 400。
-        """
+        """新增微信账号配置。"""
         try:
             body = await request.json()
         except Exception:
@@ -165,7 +158,7 @@ def register(routes, app_components):
 
     @routes.delete("/api/wechat/accounts/{account_id}")
     async def delete_wechat_account(request):
-        """删除微信账号配置 + 凭证文件 + 停止适配器（若运行中）。不存在 → 404。"""
+        """删除微信账号配置 + 凭证文件 + 停止适配器（若运行中）。"""
         account_id = request.match_info["account_id"]
         try:
             accounts = _get_wechat_accounts_config()
@@ -173,7 +166,6 @@ def register(routes, app_components):
                 return web.json_response(
                     {"error": f"account not found: {account_id}"}, status=404,
                 )
-            # 先停止 + 注销适配器（避免删除凭证后适配器仍尝试长轮询）
             adapter_manager = getattr(app_components, "adapter_manager", None)
             if adapter_manager is not None:
                 try:
@@ -197,16 +189,7 @@ def register(routes, app_components):
 
     @routes.get("/api/wechat/login/{account_id}/qrcode")
     async def wechat_login_qrcode(request):
-        """SSE 二维码登录流。后端在 executor 中调用 weixin_ilink.login()。
-
-        事件:
-        - event: qrcode  data: {qr_url, qr_base64?}
-        - event: status   data: {status, message}
-        - event: done     data: {ok: true} | {ok: false, error: "..."}
-        - 心跳: `: ping` 每 5s
-
-        同账号并发登录 → 409。客户端断开 → 取消 executor future + 释放锁。
-        """
+        """SSE 二维码登录流。后端在 executor 中调用 weixin_ilink.login()。"""
         account_id = request.match_info["account_id"]
         accounts = _get_wechat_accounts_config()
         if not any(a.get("id") == account_id for a in accounts):
@@ -238,8 +221,6 @@ def register(routes, app_components):
             creds_path = _wechat_credentials_path(account_id)
             creds_path.parent.mkdir(parents=True, exist_ok=True)
 
-            # SDK status → user-facing status mapping
-            # (SDK typo "scaned" preserved as key)
             status_map = {
                 "scaned": ("scanning", "请确认登录"),
                 "confirmed": ("confirmed", "登录成功"),
@@ -247,7 +228,6 @@ def register(routes, app_components):
             }
 
             def _on_qrcode(url: str) -> None:
-                """SDK 回调（executor 线程中执行）→ 推 qrcode 事件。"""
                 payload: dict = {"qr_url": url}
                 try:
                     import io
@@ -262,13 +242,12 @@ def register(routes, app_components):
                     b64 = _b64.b64encode(buf.getvalue()).decode("ascii")
                     payload["qr_base64"] = f"data:image/png;base64,{b64}"
                 except Exception:
-                    pass  # qrcode lib 未安装 → 前端用 qr_url 自行渲染
+                    pass
                 loop.call_soon_threadsafe(
                     events_queue.put_nowait, ("qrcode", payload)
                 )
 
             def _on_status_change(status: str) -> None:
-                """SDK 回调 → 推 status 事件。"""
                 mapped, message = status_map.get(
                     status, ("failed", f"未知状态: {status}")
                 )
@@ -278,7 +257,6 @@ def register(routes, app_components):
                 )
 
             def _do_login():
-                """在 executor 线程中执行阻塞 login()。"""
                 try:
                     from weixin_ilink import login  # lazy import
                     creds = login(
@@ -303,13 +281,6 @@ def register(routes, app_components):
                 )
 
             async def _heartbeat():
-                """每 2s 发送心跳注释，防止代理超时断开。
-
-                同时检测客户端断开（transport 关闭 / 写入失败），通知主循环
-                结束以释放账号锁——否则客户端未等 done 就关闭连接时，
-                asyncio.Lock 会永久泄漏，导致该账号后续二维码请求恒 409。
-                2s 间隔让"关闭弹窗后立即重开"能快速拿到锁。
-                """
                 while True:
                     await asyncio.sleep(2)
                     transport = request.transport
@@ -345,7 +316,6 @@ def register(routes, app_components):
                         await _send("done", {"ok": False, "error": payload})
                         break
                     elif event_type == "disconnect":
-                        # 客户端已断开 → 结束 SSE 处理，finally 释放账号锁
                         break
             except (ConnectionResetError, asyncio.CancelledError):
                 pass
@@ -363,14 +333,11 @@ def register(routes, app_components):
                     await resp.write_eof()
                 except Exception:
                     pass
-                # 登录成功后自动启动 WeChatAdapter，保持账户在线状态（长轮询维持会话）
-                # 仅在 adapter_manager 已注入时执行；失败只 log warning，不影响 SSE 关闭
                 if login_succeeded:
                     adapter_manager = getattr(app_components, "adapter_manager", None)
                     if adapter_manager is not None:
                         try:
                             from adapters.wechat import WeChatAdapter
-                            # 已注册则先停止+注销旧的，避免重复（例如重复登录场景）
                             try:
                                 existing = adapter_manager.get("wechat", account_id)
                                 if existing is not None:
@@ -391,7 +358,6 @@ def register(routes, app_components):
                                 account_id=account_id,
                                 main_model=main_model,
                             )
-                            # 注入 session_expired 回调（watchdog 触发后通知 WebUI）
                             adapter.on_session_expired = _make_session_expired_callback(account_id)
                             adapter_manager.register(adapter, account_id=account_id)
                             await adapter.start()
@@ -408,7 +374,7 @@ def register(routes, app_components):
 
     @routes.post("/api/wechat/logout/{account_id}")
     async def wechat_logout(request):
-        """删除凭证文件 + 停止适配器（若运行中）。未配置 → 404。"""
+        """删除凭证文件 + 停止适配器（若运行中）。"""
         account_id = request.match_info["account_id"]
         try:
             accounts = _get_wechat_accounts_config()
@@ -436,7 +402,7 @@ def register(routes, app_components):
 
     @routes.get("/api/wechat/status/{account_id}")
     async def wechat_status(request):
-        """返回账号登录状态。未配置 → 404。"""
+        """返回账号登录状态。"""
         account_id = request.match_info["account_id"]
         try:
             accounts = _get_wechat_accounts_config()
@@ -460,8 +426,3 @@ def register(routes, app_components):
         except Exception as e:
             logger.error(f"WebUI wechat_status error: {e}")
             return web.json_response({"error": str(e)}, status=500)
-
-
-
-
-

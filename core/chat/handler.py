@@ -20,10 +20,102 @@ from core.config import DEFAULT_PERSONA_ID, build_memory_scope_uid, parse_uid
 from core.chat.pipeline import ChatPipeline
 from core.dialogue import DialogueThinker
 from core.dialogue.topic_tracker import TopicTracker
+import core.chat.display as _display
 from core.chat.display import (
     spinner_task, print_reply_token, print_reply_segmented,
     print_rel_change, get_welcome_message, SessionStats,
 )
+
+
+# ========== 共享 CLI 辅助函数（ChatHandler 与 adapters/cli_runner 共用）==========
+
+def parse_debounce_seconds(config: dict | None, default: float = 3.0) -> float:
+    """Safely parse debounce_seconds from config dict."""
+    try:
+        raw = (config or {}).get("debounce_seconds", default)
+        return float(default if raw is None else raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def print_cli_welcome(persona, start_level: int, debounce_seconds: float, *, default_name: str = "慕") -> str:
+    """Print CLI welcome banner and return display persona name."""
+    persona_name = persona.name if persona else default_name
+    welcome = _display.get_welcome_message(persona, start_level)
+    print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {welcome}")
+    print(f"{Colors.DIM}输入 /help 查看可用命令{Colors.RESET}")
+    if debounce_seconds > 0:
+        print(f"{Colors.DIM}消息累积: 输入后 {debounce_seconds} 秒内可继续输入，合并后一起发送{Colors.RESET}")
+    print()
+    return persona_name
+
+
+def print_debounce_status(count: int, debounce_seconds: float) -> None:
+    """Print feedback when a CLI message is queued in debounce mode."""
+    if count == 1:
+        print(f"  {Colors.DIM}⏳ 等待更多消息...（{debounce_seconds} 秒后发送）{Colors.RESET}", flush=True)
+    else:
+        print(f"  {Colors.DIM}✓ 已收集 {count} 条消息，继续输入或等待发送{Colors.RESET}", flush=True)
+
+
+async def stream_cli_turn(
+    pipeline,
+    user_id: str,
+    text: str,
+    persona_id: str,
+    persona_name: str,
+    stats: SessionStats,
+    last_reply: list[str],
+    *,
+    scope_kwargs: dict | None = None,
+    clear_spinner: bool = False,
+    segmented_config: dict | None = None,
+) -> int:
+    """Execute one CLI pipeline turn with spinner animation and streaming tokens."""
+    first_token = [True]
+    spinner_stop = asyncio.Event()
+
+    def _on_token(token: str):
+        last_reply[0] += token
+        if first_token[0]:
+            spinner_stop.set()
+            if clear_spinner:
+                print(f"\r{' ' * 50}\r", end="", flush=True)
+            _display.print_reply_token(persona_name, token, True)
+            first_token[0] = False
+        else:
+            _display.print_reply_token(persona_name, token, False)
+
+    spinner = asyncio.create_task(_display.spinner_task(spinner_stop, persona_name))
+    try:
+        reply, rel_level = await pipeline.process(
+            user_id,
+            text,
+            persona_id,
+            on_token=_on_token,
+            **(scope_kwargs or {}),
+        )
+    finally:
+        if not spinner_stop.is_set():
+            spinner_stop.set()
+        spinner.cancel()
+        try:
+            await spinner
+        except asyncio.CancelledError:
+            pass
+
+    stats.end_level = rel_level
+    if first_token[0]:
+        if segmented_config is not None:
+            await _display.print_reply_segmented(persona_name, reply, segmented_config)
+        else:
+            print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {reply}")
+    else:
+        print()
+
+    _display.print_rel_change(rel_level)
+    last_reply[0] = ""
+    return rel_level
 
 
 # ========== ChatHandler ==========
@@ -85,6 +177,10 @@ class ChatHandler:
 
     def activate_default_model(self, app=None):
         """Apply a newly configured registry default to live components."""
+        target_app = app if app is not None else getattr(self, "_app", None)
+        if target_app is not None and hasattr(target_app, "refresh_active_llm"):
+            return target_app.refresh_active_llm()
+
         llm = None
         if self._registry is not None:
             available = getattr(self._registry, "available_models", None)
@@ -95,6 +191,12 @@ class ChatHandler:
                     llm = None
 
         self.pipeline.set_llm(llm)
+
+        if self._llm_emotion_analyzer is not None and hasattr(self._llm_emotion_analyzer, "set_llm"):
+            self._llm_emotion_analyzer.set_llm(llm)
+
+        if self.memory_mgr is not None and hasattr(self.memory_mgr, "set_llm"):
+            self.memory_mgr.set_llm(llm)
 
         if self._vision_manager is not None:
             if hasattr(self._vision_manager, "update_main_model"):
@@ -131,7 +233,6 @@ class ChatHandler:
             else:
                 self._proactive.set_llm_generator(None)
 
-        target_app = app if app is not None else getattr(self, "_app", None)
         if target_app is not None:
             poster = getattr(target_app, "moments_poster", None)
             if poster is not None:
@@ -192,69 +293,26 @@ class ChatHandler:
         *,
         clear_spinner: bool = False,
     ) -> None:
-        """处理用户输入并流式输出 AI 回复
-
-        Args:
-            user_id: 用户 ID
-            text: 用户输入文本
-            persona_name: 当前人设名称
-            stats: 会话统计对象
-            last_reply: 用于累积回复 token 的列表（单元素）
-            clear_spinner: 是否先清除 spinner 行（去抖模式用）
-        """
-        first_token = [True]
-        spinner_stop = asyncio.Event()
-
-        def _on_token(token: str):
-            nonlocal first_token
-            last_reply[0] += token
-            if first_token[0]:
-                spinner_stop.set()
-                if clear_spinner:
-                    print(f"\r{' ' * 50}\r", end="", flush=True)
-                print_reply_token(persona_name, token, True)
-                first_token[0] = False
-            else:
-                print_reply_token(persona_name, token, False)
-
-        spinner = asyncio.create_task(
-            spinner_task(spinner_stop, persona_name)
+        """处理用户输入并流式输出 AI 回复"""
+        await stream_cli_turn(
+            self.pipeline,
+            user_id,
+            text,
+            self.current_persona_id,
+            persona_name,
+            stats,
+            last_reply,
+            scope_kwargs=self._scope_kwargs(user_id),
+            clear_spinner=clear_spinner,
+            segmented_config=self.config,
         )
-        try:
-            reply, rel_level = await self.pipeline.process(
-                user_id, text, self.current_persona_id,
-                on_token=_on_token,
-                **self._scope_kwargs(user_id),
-            )
-        finally:
-            if not spinner_stop.is_set():
-                spinner_stop.set()
-            spinner.cancel()
-            try:
-                await spinner
-            except asyncio.CancelledError:
-                pass
-        stats.end_level = rel_level
-
-        if first_token[0]:
-            await print_reply_segmented(persona_name, reply, self.config)
-        else:
-            print()
-
-        print_rel_change(rel_level)
-        last_reply[0] = ""
 
     # ---- 主入口 ----
 
     async def run(self):
         """启动聊天循环"""
         persona = self.persona_loader.get(self.current_persona_id)
-        persona_name = persona.name if persona else "小雨"
-        try:
-            raw_debounce = self.config.get("debounce_seconds", 3)
-            debounce_seconds = float(3 if raw_debounce is None else raw_debounce)
-        except (TypeError, ValueError):
-            debounce_seconds = 3.0
+        debounce_seconds = parse_debounce_seconds(self.config)
         poll_timeout = debounce_seconds if debounce_seconds > 0 else 1.0
         user_id = "local_user"
 
@@ -269,16 +327,12 @@ class ChatHandler:
         )) if self._affection_storage else 50
         last_reply = [""]
 
+        persona_name = persona.name if persona else "小雨"
         logger.info(f"模型: {self._registry.get().model_name}")
         logger.info(f"人设: {persona_name}")
 
         # 欢迎语
-        welcome = get_welcome_message(persona, stats.start_level)
-        print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {welcome}")
-        print(f"{Colors.DIM}输入 /help 查看可用命令{Colors.RESET}")
-        if debounce_seconds > 0:
-            print(f"{Colors.DIM}消息累积: 输入后 {debounce_seconds} 秒内可继续输入，合并后一起发送{Colors.RESET}")
-        print()
+        print_cli_welcome(persona, stats.start_level, debounce_seconds, default_name="小雨")
 
         # 输入队列
         message_queue: list[str] = []
@@ -379,11 +433,7 @@ class ChatHandler:
 
                 # 加入消息队列（去抖模式）
                 message_queue.append(user_input)
-                count = len(message_queue)
-                if count == 1:
-                    print(f"  {Colors.DIM}⏳ 等待更多消息...（{debounce_seconds} 秒后发送）{Colors.RESET}", flush=True)
-                else:
-                    print(f"  {Colors.DIM}✓ 已收集 {count} 条消息，继续输入或等待发送{Colors.RESET}", flush=True)
+                print_debounce_status(len(message_queue), debounce_seconds)
 
         except asyncio.CancelledError:
             if last_reply[0]:

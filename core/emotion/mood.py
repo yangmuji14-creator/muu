@@ -21,6 +21,7 @@ from typing import Any
 
 from loguru import logger
 
+from core.storage.db import get_connection, get_db, get_db_path
 from .analyzer import EmotionType, EmotionResult
 
 
@@ -196,7 +197,6 @@ class MoodEngine:
     def __init__(self, data_dir: str | Path):
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
-        from core.storage.db import get_db_path
         self._db_path = get_db_path(self._data_dir)
         self._local = threading.local()
         self._cache: dict[str, MoodState] = {}
@@ -204,24 +204,20 @@ class MoodEngine:
 
     @property
     def _conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            from core.storage.db import open_db
-            self._local.conn = open_db(self._db_path)
-        return self._local.conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(conn, "_closed", False):
+            conn = get_connection(self._db_path)
+            self._local.conn = conn
+        return conn
 
     def _init_db(self):
-        from core.storage.db import open_db
-        conn = open_db(self._db_path)
-        try:
+        with get_db(self._db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS moods (
                     user_id TEXT PRIMARY KEY,
                     state   TEXT NOT NULL
                 )
             """)
-            conn.commit()
-        finally:
-            conn.close()  # `with open_db(...)` 只管事务不关连接，此前每次实例化泄漏一个
 
     # ---- 公开接口 ----
 
@@ -418,11 +414,11 @@ class MoodEngine:
 
     def _save(self, user_id: str, state: MoodState) -> None:
         """保存情绪状态到 SQLite"""
-        self._conn.execute(
-            "INSERT OR REPLACE INTO moods (user_id, state) VALUES (?, ?)",
-            (user_id, json.dumps(state.to_dict(), ensure_ascii=False)),
-        )
-        self._conn.commit()
+        with get_db(self._db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO moods (user_id, state) VALUES (?, ?)",
+                (user_id, json.dumps(state.to_dict(), ensure_ascii=False)),
+            )
 
     def close(self):
         if hasattr(self._local, "conn") and self._local.conn:
@@ -430,5 +426,8 @@ class MoodEngine:
                 self._local.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
                 pass
-            self._local.conn.close()
+            try:
+                self._local.conn.close()
+            except Exception:
+                pass
             self._local.conn = None

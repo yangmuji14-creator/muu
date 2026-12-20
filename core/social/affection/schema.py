@@ -42,8 +42,6 @@ CREATE_TABLE_SQL: str = """CREATE TABLE IF NOT EXISTS affection (
 );"""
 
 
-from .storage import UnifiedAffectionStorage
-
 @runtime_checkable
 class AffectionStorage(Protocol):
     """亲密度存储接口 — 所有后端实现必须遵循此协议"""

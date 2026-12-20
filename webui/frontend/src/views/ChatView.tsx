@@ -6,7 +6,6 @@ import { motion } from 'motion/react';
 import {
   ChatMessage,
   StickerGroup,
-  chatStream,
   deleteLastMessagePair,
   fetchHistory,
   listStickers,
@@ -17,8 +16,11 @@ import {
 import { Composer } from '../components/Composer';
 import { InteractiveTileCanvas } from '../components/InteractiveTileCanvas';
 import { ThinkingBlock } from '../components/ThinkingBlock';
+import { StickerMeta, useChatStream } from '../hooks/useChatStream';
+import { useMessageDebounce } from '../hooks/useMessageDebounce';
 import { friendlyTime, timeGreeting } from '../lib/format';
-import { useApp } from '../store/AppContext';
+import { useSession } from '../store/SessionContext';
+import { useUI } from '../store/UIContext';
 
 const STARTER_PROMPTS = [
   '今天过得怎么样？跟我聊聊你此刻在想什么。',
@@ -63,63 +65,66 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
 }
 
 export function ChatView() {
+  const { theme, welcomeGridEnabled, openSettings, notify } = useUI();
   const {
-    theme,
-    welcomeGridEnabled,
     activeConversationId,
     activeConversation,
     startNewConversation,
     companionState,
     modelSummary,
-    openSettings,
     bumpState,
-    notify,
     reloadConversations,
-  } = useApp();
+  } = useSession();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(false);
-  const [streaming, setStreaming] = useState(false);
   const [stickers, setStickers] = useState<StickerGroup[]>([]);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
-  const streamRef = useRef<{ abort: () => void } | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const debounceTimerRef = useRef<number | null>(null);
-  const pendingTextsRef = useRef<string[]>([]);
-  const activeConvIdRef = useRef<string | null>(activeConversationId);
-  activeConvIdRef.current = activeConversationId;
-  const creatingConversationRef = useRef(false);
-  const skipNextConversationResetRef = useRef<string | null>(null);
   const historySeqRef = useRef(0);
   const historyAbortRef = useRef<AbortController | null>(null);
 
-  const clearPendingDebounce = useCallback(() => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    pendingTextsRef.current = [];
-  }, []);
-
-  const handleStop = useCallback(() => {
-    streamRef.current?.abort();
-    streamRef.current = null;
-    setStreaming(false);
-    setMessages((prev) => {
-      const copy = [...prev];
-      const last = copy[copy.length - 1];
-      if (last?.role === 'assistant' && last.streaming) {
-        copy[copy.length - 1] = {
-          ...last,
-          streaming: false,
-          phaseLabel: '',
-          reasoningDone: true,
-        };
-      }
-      return copy;
+  const scrollToBottom = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
     });
   }, []);
+
+  const handleStreamComplete = useCallback(() => {
+    bumpState();
+    reloadConversations();
+  }, [bumpState, reloadConversations]);
+
+  const personaId =
+    activeConversation?.persona_id || companionState?.persona_id || 'girlfriend_001';
+
+  const {
+    streaming,
+    sendStream,
+    handleStop,
+    abortStream,
+    hasActiveStream,
+    ensureConversation,
+    isSelfCreatedTransition,
+    consumeSelfCreatedTransition,
+  } = useChatStream({
+    activeConversationId,
+    personaId,
+    startNewConversation,
+    setMessages,
+    onScrollToBottom: scrollToBottom,
+    onStreamComplete: handleStreamComplete,
+  });
+
+  const { enqueue: enqueueMessage, cancel: clearPendingDebounce } = useMessageDebounce({
+    delayMs: 220,
+    conversationId: activeConversationId,
+    shouldSkipReset: isSelfCreatedTransition,
+    onFlush: sendStream,
+  });
 
   useEffect(() => {
     listStickers().then(setStickers).catch(() => {});
@@ -158,228 +163,38 @@ export function ChatView() {
   }, []);
 
   useEffect(() => {
-    if (
-      activeConversationId &&
-      (creatingConversationRef.current ||
-        skipNextConversationResetRef.current === activeConversationId)
-    ) {
-      if (skipNextConversationResetRef.current === activeConversationId) {
-        skipNextConversationResetRef.current = null;
-      }
+    if (consumeSelfCreatedTransition(activeConversationId)) {
       return;
     }
-    skipNextConversationResetRef.current = null;
     clearPendingDebounce();
-    streamRef.current?.abort();
-    streamRef.current = null;
-    setStreaming(false);
+    abortStream();
     loadHistory(activeConversationId);
-  }, [activeConversationId, loadHistory, clearPendingDebounce]);
+  }, [
+    activeConversationId,
+    consumeSelfCreatedTransition,
+    clearPendingDebounce,
+    abortStream,
+    loadHistory,
+  ]);
 
   useEffect(() => {
     return () => {
-      clearPendingDebounce();
-      streamRef.current?.abort();
-      streamRef.current = null;
       historySeqRef.current += 1;
       historyAbortRef.current?.abort();
       historyAbortRef.current = null;
     };
-  }, [clearPendingDebounce]);
+  }, []);
 
   useEffect(() => {
     if (!activeConversationId) return;
     return subscribeHistoryEvents(activeConversationId, () => {
-      if (!streamRef.current) loadHistory(activeConversationId);
+      if (!hasActiveStream()) loadHistory(activeConversationId);
     });
-  }, [activeConversationId, loadHistory]);
-
-  const scrollToBottom = useCallback(() => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    requestAnimationFrame(() => {
-      el.scrollTop = el.scrollHeight;
-    });
-  }, []);
+  }, [activeConversationId, hasActiveStream, loadHistory]);
 
   useEffect(() => {
     scrollToBottom();
   }, [messages.length, scrollToBottom]);
-
-  const flushSend = useCallback(
-    async (
-      combinedText: string,
-      stickerMeta?: { pack: string; emotion: string; filename: string; url: string },
-    ) => {
-      let cid = activeConversationId;
-      if (!cid) {
-        creatingConversationRef.current = true;
-        try {
-          const created = await startNewConversation();
-          if (!created) return;
-          cid = created.conversation_id;
-          if (activeConvIdRef.current !== cid) {
-            skipNextConversationResetRef.current = cid;
-          }
-        } finally {
-          creatingConversationRef.current = false;
-        }
-      }
-
-      const personaId = activeConversation?.persona_id || companionState?.persona_id || 'girlfriend_001';
-      const requestId = `web_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-      setStreaming(true);
-      const thinkStartRef = { ts: 0 };
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: '',
-          reasoning: '',
-          streaming: true,
-          phaseLabel: '连接思考中…',
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-
-      let rawAccum = '';
-      let sseReasoning = '';
-
-      const handle = chatStream({
-        body: {
-          content: combinedText,
-          conversation_id: cid,
-          persona_id: personaId,
-          request_id: requestId,
-          ...(stickerMeta
-            ? {
-                sticker: {
-                  pack: stickerMeta.pack,
-                  emotion: stickerMeta.emotion,
-                  filename: stickerMeta.filename,
-                },
-              }
-            : {}),
-        },
-        onPhase: ({ label }) => {
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last?.role === 'assistant' && last.streaming) {
-              copy[copy.length - 1] = { ...last, phaseLabel: label };
-            }
-            return copy;
-          });
-        },
-        onReasoning: ({ text }) => {
-          if (!thinkStartRef.ts) thinkStartRef.ts = performance.now();
-          sseReasoning += text;
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last?.role === 'assistant') {
-              copy[copy.length - 1] = {
-                ...last,
-                reasoning: sseReasoning,
-                reasoningDone: false,
-                phaseLabel: '深度思考中…',
-              };
-            }
-            return copy;
-          });
-        },
-        onToken: ({ token }) => {
-          rawAccum += token;
-          const inline = parseInlineThink(rawAccum);
-          if (inline.inThink && !thinkStartRef.ts) thinkStartRef.ts = performance.now();
-          const finalReasoning = sseReasoning || inline.thinking;
-          const isThinkActive = Boolean(!inline.reply && (inline.inThink || (sseReasoning && !rawAccum)));
-
-          const durationMs =
-            !isThinkActive && thinkStartRef.ts
-              ? Math.max(200, performance.now() - thinkStartRef.ts)
-              : undefined;
-
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last?.role === 'assistant') {
-              copy[copy.length - 1] = {
-                ...last,
-                content: inline.reply,
-                reasoning: finalReasoning,
-                reasoningDone: !isThinkActive,
-                reasoningDurationMs: durationMs ?? last.reasoningDurationMs,
-                phaseLabel: isThinkActive ? '深度思考中…' : '',
-              };
-            }
-            return copy;
-          });
-          scrollToBottom();
-        },
-        onSticker: (st) => {
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last?.role === 'assistant') {
-              copy[copy.length - 1] = { ...last, sticker: st };
-            }
-            return copy;
-          });
-        },
-        onDone: ({ reply, voice_url }) => {
-          streamRef.current = null;
-          setStreaming(false);
-          const inline = parseInlineThink(reply ?? rawAccum);
-          const finalReasoning = sseReasoning || inline.thinking;
-          const durationMs = thinkStartRef.ts ? Math.max(200, performance.now() - thinkStartRef.ts) : undefined;
-
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last?.role === 'assistant') {
-              copy[copy.length - 1] = {
-                ...last,
-                content: inline.reply || last.content,
-                reasoning: finalReasoning || last.reasoning,
-                reasoningDone: true,
-                reasoningDurationMs: durationMs ?? last.reasoningDurationMs,
-                voice: voice_url || last.voice,
-                streaming: false,
-                phaseLabel: '',
-              };
-            }
-            return copy;
-          });
-          bumpState();
-          reloadConversations();
-        },
-        onError: ({ error }) => {
-          streamRef.current = null;
-          setStreaming(false);
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last?.role === 'assistant') {
-              copy[copy.length - 1] = {
-                ...last,
-                content: last.content || error,
-                streaming: false,
-                phaseLabel: '',
-                error: true,
-              };
-            }
-            return copy;
-          });
-        },
-      });
-
-      streamRef.current = handle;
-    },
-    [activeConversationId, activeConversation, companionState, startNewConversation, scrollToBottom, bumpState, reloadConversations],
-  );
 
   const handleSend = useCallback(
     (text: string) => {
@@ -391,37 +206,15 @@ export function ChatView() {
           timestamp: new Date().toISOString(),
         },
       ]);
-
-      pendingTextsRef.current.push(text);
-      if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
-
-      // Keep crisp responsiveness while supporting rapid multi-line coalescing
-      debounceTimerRef.current = window.setTimeout(() => {
-        const joined = pendingTextsRef.current.join('\n');
-        pendingTextsRef.current = [];
-        debounceTimerRef.current = null;
-        flushSend(joined);
-      }, 220);
+      enqueueMessage(text);
     },
-    [flushSend],
+    [enqueueMessage],
   );
 
   const handleUploadImage = useCallback(
     async (file: File) => {
-      let cid = activeConversationId;
-      if (!cid) {
-        creatingConversationRef.current = true;
-        try {
-          const created = await startNewConversation();
-          if (!created) return;
-          cid = created.conversation_id;
-          if (activeConvIdRef.current !== cid) {
-            skipNextConversationResetRef.current = cid;
-          }
-        } finally {
-          creatingConversationRef.current = false;
-        }
-      }
+      const cid = await ensureConversation();
+      if (!cid) return;
       try {
         const res = await uploadImage(file, { conversation_id: cid });
         setMessages((prev) => [
@@ -438,11 +231,11 @@ export function ChatView() {
         notify(err instanceof Error ? err.message : '图片上传失败', 'error');
       }
     },
-    [activeConversationId, startNewConversation, notify],
+    [ensureConversation, notify],
   );
 
   const handlePickSticker = useCallback(
-    async (sticker: { pack: string; emotion: string; filename: string; url: string }) => {
+    async (sticker: StickerMeta) => {
       setMessages((prev) => [
         ...prev,
         {
@@ -452,9 +245,9 @@ export function ChatView() {
           timestamp: new Date().toISOString(),
         },
       ]);
-      await flushSend(`[表情:${sticker.emotion}]`, sticker);
+      await sendStream(`[表情:${sticker.emotion}]`, sticker);
     },
-    [flushSend],
+    [sendStream],
   );
 
   const handleRegenerate = useCallback(async () => {
@@ -464,11 +257,11 @@ export function ChatView() {
     try {
       await deleteLastMessagePair(activeConversationId);
       setMessages((prev) => prev.slice(0, -1));
-      await flushSend(lastUser.content);
+      await sendStream(lastUser.content);
     } catch (err) {
       notify(err instanceof Error ? err.message : '重新生成失败', 'error');
     }
-  }, [activeConversationId, streaming, messages, flushSend, notify]);
+  }, [activeConversationId, streaming, messages, sendStream, notify]);
 
   const personaName = companionState?.persona_name || activeConversation?.persona_name || '慕';
   const hasModels = (modelSummary?.providers?.length ?? 0) > 0;

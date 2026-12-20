@@ -52,12 +52,18 @@ class MemoryStorage:
     # ---- 连接管理 ----
 
     @property
+    def db_path(self) -> Path:
+        """统一 SQLite 数据库文件路径。"""
+        return self._db_path
+
+    @property
     def _conn(self) -> sqlite3.Connection:
-        """线程级 SQLite 连接"""
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            from core.storage.db import open_db
-            self._local.conn = open_db(self._db_path)
-        return self._local.conn
+        """统一通过 ``core.storage.db.get_connection`` 获取线程级 SQLite 连接。"""
+        override = getattr(self._local, "conn", None)
+        if override is not None and not getattr(override, "_closed", False):
+            return override
+        from core.storage.db import get_connection
+        return get_connection(self._db_path)
 
     def _init_db(self):
         """建表（线程安全）"""
@@ -439,17 +445,35 @@ class MemoryStorage:
         )
 
     def close(self):
-        """关闭数据库连接，清理 WAL 文件"""
-        if hasattr(self._local, "conn") and self._local.conn:
+        """关闭当前线程的数据库连接并清理 WAL 文件"""
+        override = getattr(self._local, "conn", None)
+        if override is not None:
             try:
-                self._local.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                override.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
                 pass
             try:
-                self._local.conn.close()
+                override.close()
             except Exception:
                 pass
             self._local.conn = None
+            return
+
+        from core.storage import db as db_mod
+        connections = getattr(db_mod._local, "connections", None)
+        if connections:
+            resolved = db_mod._resolve_db_key(self._db_path)
+            conn = connections.pop(resolved, None)
+            if conn is not None and not getattr(conn, "_closed", False):
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self._local.conn = None
 
     @property
     def data_dir(self) -> Path:

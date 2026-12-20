@@ -28,15 +28,23 @@ from loguru import logger
 
 from core.config import CONFIG_DIR, DATA_DIR
 from .base import BaseAdapter, AdapterMessage, AdapterConfig
-
-
-# 凭证存储目录（所有 WeChat 账号共享同一目录，文件名按 account_id 区分）
-_CREDENTIALS_DIR = DATA_DIR / "credentials"
-
-# account_id 校验规则：只允许字母/数字/下划线/连字符，"default" 豁免长度限制
-_ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
-_ACCOUNT_ID_MAX_LEN = 32
-_ACCOUNT_ID_MIN_LEN = 3
+from .segmenter import MessageSegmenter
+from .wechat_auth import (
+    ACCOUNT_ID_MAX_LEN as _ACCOUNT_ID_MAX_LEN,
+    ACCOUNT_ID_MIN_LEN as _ACCOUNT_ID_MIN_LEN,
+    ACCOUNT_ID_PATTERN as _ACCOUNT_ID_PATTERN,
+    CREDENTIALS_DIR as _CREDENTIALS_DIR,
+    SessionExpiredError,
+    credential_paths_for,
+    ensure_credentials_dir,
+    extract_raw_wechat_id as _extract_raw_wechat_id,
+    load_credentials as _load_credentials,
+    perform_qr_login,
+    persist_cursor as _persist_bot_cursor,
+    probe_existing_bot,
+    qrcode_to_terminal as _qrcode_to_terminal,
+    validate_account_id as _validate_account_id,
+)
 
 # 附件文件名清洗：剔除路径分隔符、Windows 非法字符、控制字符与 ".." 路径遍历段
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -93,97 +101,12 @@ def _safe_attachment_path(base_dir: Path, raw_user: Any, message_id: Any, ext: s
     return str(candidate)
 
 
-def _qrcode_to_terminal(qr_url: str) -> None:
-    """在终端打印 ASCII 二维码
-
-    尝试用 qrcode 库生成，否则直接打印 URL。
-    """
-    try:
-        import qrcode  # type: ignore[import]
-        qr = qrcode.QRCode(border=1)
-        qr.add_data(qr_url)
-        qr.make()
-        qr.print_ascii(invert=True)
-    except Exception:
-        print(f"\n[微信二维码] {qr_url}\n")
-
-
 def _ensure_credentials_dir() -> None:
-    _CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def _load_credentials(path: Path) -> dict[str, Any] | None:
-    """从指定路径加载凭证（多账号：每个账号独立凭证文件）"""
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-    return None
-
-
-def _validate_account_id(account_id: str) -> str:
-    """校验 account_id，防 path traversal 与非法字符
-
-    规则：
-    - "default" 豁免长度限制（向后兼容默认账号）
-    - 其他账号：3-32 字符，只允许 [A-Za-z0-9_-]
-    - 任何含 /、\\、.. 的输入一律 raise ValueError
-    """
-    if account_id == "default":
-        return account_id
-    if not account_id:
-        raise ValueError("account_id 不能为空")
-    # 显式拒绝 path traversal 字符（双保险，正则已经不允许 / \\）
-    if "/" in account_id or "\\" in account_id or ".." in account_id:
-        raise ValueError(
-            f"account_id 含非法路径字符: {account_id!r}"
-        )
-    if not _ACCOUNT_ID_PATTERN.match(account_id):
-        raise ValueError(
-            f"account_id 只允许字母/数字/下划线/连字符: {account_id!r}"
-        )
-    if not (_ACCOUNT_ID_MIN_LEN <= len(account_id) <= _ACCOUNT_ID_MAX_LEN):
-        raise ValueError(
-            f"account_id 长度必须在 {_ACCOUNT_ID_MIN_LEN}-{_ACCOUNT_ID_MAX_LEN} 之间: {account_id!r}"
-        )
-    return account_id
+    ensure_credentials_dir(_CREDENTIALS_DIR)
 
 
 def _credential_paths_for(account_id: str) -> tuple[Path, Path]:
-    """根据 account_id 计算凭证文件与 sync 文件路径
-
-    - account_id="default" → wechat.json / wechat.json.sync（向后兼容旧路径）
-    - 其他 → wechat_{account_id}.json / wechat_{account_id}.json.sync
-    """
-    if account_id == "default":
-        return _CREDENTIALS_DIR / "wechat.json", _CREDENTIALS_DIR / "wechat.json.sync"
-    return (
-        _CREDENTIALS_DIR / f"wechat_{account_id}.json",
-        _CREDENTIALS_DIR / f"wechat_{account_id}.json.sync",
-    )
-
-
-def _extract_raw_wechat_id(user_id: str) -> str:
-    """从 user_id 提取真实微信 from_user
-
-    支持两种格式（向后兼容）：
-    - 新格式: "wechat::{account_id}::{from_user}" → 取最后 :: 段
-    - 旧格式: "wechat_{from_user}" → 去 wechat_ 前缀
-    """
-    if user_id.startswith("wechat::"):
-        # 双冒号分隔：wechat :: account_id :: from_user
-        parts = user_id.split("::", 2)
-        # parts = ["wechat", account_id, from_user]；from_user 本身可能含 ::，取第 3 段起全部
-        return parts[2] if len(parts) >= 3 else ""
-    if user_id.startswith("wechat_"):
-        return user_id[len("wechat_"):]
-    return user_id
-
-
-class SessionExpiredError(Exception):
-    """微信 session 过期（SDK errcode=-14），需要重新扫码登录。"""
-    pass
+    return credential_paths_for(account_id, _CREDENTIALS_DIR)
 
 
 class WeChatAdapter(BaseAdapter):
@@ -264,39 +187,15 @@ class WeChatAdapter(BaseAdapter):
                     cursor_file=str(self._sync_file),
                     auto_save_cursor=True,
                 )
-                # 主动探测 token 有效性（WeixinBot.__init__ 不验证 token，只构造 ILinkClient）
-                # probe 的 poll() 可能更新 client.cursor，需立即持久化到 cursor_file
                 loop = asyncio.get_running_loop()
-                try:
-                    probe_resp = await loop.run_in_executor(None, self._bot.client.poll)
-                    errcode = probe_resp.get("errcode") or 0
-                    ret = probe_resp.get("ret") or 0
-                    if errcode == -14 or ret == -14:
-                        logger.warning(
-                            f"WeChat[{self.account_id}]: token expired (probe errcode=-14), will re-login"
-                        )
-                        self._persist_cursor()
-                        self._bot = None
-                        self._credentials = None
-                    else:
-                        # probe 成功，cursor 可能已更新，立即持久化
-                        self._persist_cursor()
-                        # 暂存 probe 期间收到的消息（long-poll 会拿走 pending 消息），
-                        # _poll_messages 注册 handler 后 dispatch，避免丢失
-                        probe_msgs = probe_resp.get("msgs") or []
-                        if probe_msgs:
-                            self._pending_probe_msgs = probe_msgs
-                            logger.info(
-                                f"WeChat[{self.account_id}]: probe captured {len(probe_msgs)} msg(s), "
-                                f"will dispatch after handlers registered"
-                            )
-                except Exception as e:
-                    logger.warning(
-                        f"WeChat[{self.account_id}]: probe poll failed: {e}, will re-login"
-                    )
-                    self._persist_cursor()
+                valid, probe_msgs = await probe_existing_bot(
+                    self._bot, self.account_id, loop
+                )
+                if not valid:
                     self._bot = None
                     self._credentials = None
+                elif probe_msgs:
+                    self._pending_probe_msgs = probe_msgs
             except Exception as e:
                 logger.warning(f"WeChat credentials invalid: {e}")
                 self._credentials = None
@@ -315,18 +214,8 @@ class WeChatAdapter(BaseAdapter):
         print("=" * 50 + "\n")
 
     def _persist_cursor(self) -> None:
-        """把 bot.client.cursor 持久化到 cursor_file（probe 后立即调用）。
-
-        SDK 在 messages() 迭代器里也会自动保存（auto_save_cursor=True），
-        但 probe poll 是绕过 messages() 的，需手动保存以保持向后兼容。
-        """
-        if self._bot and getattr(self._bot, "_cursor_file", None):
-            try:
-                self._bot._cursor_file.write_text(
-                    self._bot.client.cursor, encoding="utf-8"
-                )
-            except OSError as e:
-                logger.warning(f"WeChat[{self.account_id}]: persist cursor failed: {e}")
+        """把 bot.client.cursor 持久化到 cursor_file（probe 后立即调用）。"""
+        _persist_bot_cursor(self._bot, self.account_id)
 
     async def _do_relogin(self) -> None:
         """走 QR 登录流程（终端打印 + SDK login），成功后构造新 WeixinBot。
@@ -335,55 +224,12 @@ class WeChatAdapter(BaseAdapter):
         WebUI 模式下用户扫码的入口是 server.py 的 SSE 端点，不走这里；
         本方法主要用于 CLI 模式 + 程序化重登场景。
         """
-        from weixin_ilink import WeixinBot, login
-
-        logger.info(f"WeChat[{self.account_id}]: starting QR code login...")
-        print("\n" + "=" * 50)
-        print("  微信登录")
-        print("=" * 50)
-        print("\n  步骤：")
-        print("  1. 确保手机上已安装微信 ClawBot 插件")
-        print("  2. 打开微信，准备扫码")
-        print("\n  正在获取二维码...")
-
         loop = asyncio.get_running_loop()
-
-        def _on_qr(url: str) -> None:
-            print("\n  请使用微信扫描下方二维码:\n")
-            _qrcode_to_terminal(url)
-            print("\n  等待扫码...")
-            print("  （二维码 5 分钟后过期）")
-
-        def _on_status(status: str) -> None:
-            if status == "scaned":
-                print("\n  已扫码，请在手机上确认登录...")
-            elif status == "confirmed":
-                print("\n  登录成功！")
-            elif status == "expired":
-                print("\n  二维码已过期，正在重新获取...")
-
-        try:
-            creds = await loop.run_in_executor(
-                None,
-                lambda: login(
-                    save_to=str(self._credentials_file),
-                    on_qrcode=_on_qr,
-                    on_status_change=_on_status,
-                ),
-            )
-            self._credentials = creds
-            self._bot = WeixinBot(
-                credentials=creds,
-                cursor_file=str(self._sync_file),
-                auto_save_cursor=True,
-            )
-        except Exception as e:
-            logger.error(f"WeChat login failed: {e}")
-            print(f"\n  [错误] 登录失败: {e}")
-            print("  请检查：")
-            print("  - 是否已安装微信 ClawBot 插件")
-            print("  - 网络连接是否正常")
-            raise
+        creds, bot = await perform_qr_login(
+            self.account_id, self._credentials_file, self._sync_file, loop
+        )
+        self._credentials = creds
+        self._bot = bot
 
     async def stop(self) -> None:
         """停止微信适配器"""
@@ -820,46 +666,25 @@ class WeChatAdapter(BaseAdapter):
                 return
             reply = text
 
-        # 读取配置的分段长度
-        max_len = 16  # 默认
-        try:
-            import json
-            from pathlib import Path
-            settings_path = CONFIG_DIR / "settings.json"
-            if settings_path.exists():
-                settings = json.loads(settings_path.read_text(encoding="utf-8"))
-                max_len = settings.get("advanced", {}).get("segment_max_length", 16)
-        except Exception:
-            pass
-
-        # 短消息直接发
-        if len(reply) <= max_len:
-            await loop.run_in_executor(None, lambda: msg.reply_text(reply))
+        segments = MessageSegmenter.split_by_length(reply, config_dir=CONFIG_DIR)
+        if not segments:
+            return
+        if len(segments) == 1:
+            await loop.run_in_executor(None, lambda: msg.reply_text(segments[0]))
             return
 
-        # 使用 MessageSegmenter 分段
-        try:
-            from core.emotion.expression import MessageSegmenter
-            segmented = MessageSegmenter.segment(reply, max_segment_length=max_len)
+        async def _send_one(seg: str) -> None:
+            await loop.run_in_executor(None, lambda s=seg: msg.reply_text(s))
 
-            for i, seg in enumerate(segmented.segments):
-                if i == 0:
-                    await loop.run_in_executor(None, lambda s=seg: msg.reply_text(s))
-                else:
-                    try:
-                        delay = MessageSegmenter.get_typing_delay(i, segmented.total_segments)
-                    except AttributeError:
-                        delay = 1.5
-                    await asyncio.sleep(min(delay, 3.0))
-                    await loop.run_in_executor(None, lambda s=seg: msg.reply_text(s))
+        try:
+            await MessageSegmenter.send_segments(segments, _send_one)
         except Exception:
-            # 分段失败 → 直接发
             await loop.run_in_executor(None, lambda: msg.reply_text(reply))
 
     async def _synthesize_tts_file(self, text: str) -> str | None:
         """TTS 合成 → mp3 临时文件；未配置/失败返回 None（调用方降级纯文本）。"""
         try:
-            from webui.tts import TTSManager, TTSStore  # 架构过渡：TTS 暂居 webui 层
+            from core.multimodal.tts import TTSManager, TTSStore
             manager = TTSManager(TTSStore(CONFIG_DIR))
             data = await manager.synthesize(text)
             out = DATA_DIR / "attachments" / "wechat" / "tts"

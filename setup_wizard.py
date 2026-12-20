@@ -327,7 +327,7 @@ def step_llm() -> tuple[str, str, str]:
 def _prompt_model(provider: str, api_key: str, info: dict) -> str:
     """尝试拉取可用模型列表，让用户选择"""
     # 延迟导入（仅在拉取模型时触发）
-    from core.provider_models import fetch_or_fallback
+    from core.llm.provider_models import fetch_or_fallback
 
     print(f"\n  🔄 正在拉取 {info['name']} 可用模型列表...")
 
@@ -746,7 +746,7 @@ def step_vision(provider: str, model_id: str = "") -> dict:
             vision["base_url"] = base
 
     # 拉取可用模型列表
-    from core.provider_models import fetch_or_fallback
+    from core.llm.provider_models import fetch_or_fallback
     print(f"\n  🔄 正在拉取可用视觉模型列表...")
     
     # 拼接 base URL（自定义的用用户输入的，其他的用 PROVIDERS 中有对应 key 的）

@@ -11,7 +11,8 @@ import {
   SunHorizon,
   UserCircle,
 } from '@phosphor-icons/react';
-import { NavTab, useApp } from '../store/AppContext';
+import { useSession } from '../store/SessionContext';
+import { NavTab, useUI } from '../store/UIContext';
 
 const NAV_ITEMS: Array<{
   key: NavTab;
@@ -32,12 +33,11 @@ export function TopBar() {
     navigate,
     theme,
     toggleTheme,
-    companionState,
     setHistoryDrawerOpen,
     setStateDrawerOpen,
-    startNewConversation,
     openSettings,
-  } = useApp();
+  } = useUI();
+  const { companionState, startNewConversation } = useSession();
 
   const personaName = companionState?.persona_name || '慕';
   const moodLabel = companionState?.mood?.label || '平静';

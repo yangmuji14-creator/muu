@@ -1,24 +1,19 @@
-"""语音服务商与音频路由域（模块化拆分，行为等价搬移）。"""
+"""语音服务商与音频路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import re
 
-from webui.routes.common import *  # noqa: F401,F403
-from webui.routes.tts_store import _synthesize_for_chat  # noqa: F401
+from aiohttp import web
+from loguru import logger
+
+from core.multimodal.tts import TTSProvider
+from webui.stores.tts_store import (
+    _serve_audio_bytes,
+    _tts_cache_dir,
+    _tts_manager,
+    _tts_store,
+)
 
 
 def register(routes, app_components):
@@ -118,24 +113,16 @@ def register(routes, app_components):
             return web.json_response({"ok": False, "error": str(e)}, status=400)
         return _serve_audio_bytes(request, data)
 
-    # ---- TTS 语音合成缓存（供聊天回复 voice 渲染；实现在 tts_store.py）----
-
     @routes.get("/api/audio/{persona_id}/{fname}")
     async def get_audio_file(request):
-        pid = request.match_info["persona_id"]
         fname = request.match_info["fname"]
         if (
             not re.fullmatch(r"[A-Za-z0-9_.-]+", fname)
             or ".." in fname
             or fname.startswith(".")
         ):
-            # ".." 能过字符白名单：打开目录会 IsADirectoryError -> 500，
-            # 连续点号也可能在软链/大小写变体下探出缓存目录
             return web.json_response({"error": "invalid name"}, status=400)
         path = _tts_cache_dir() / fname
         if not path.is_file():
             return web.json_response({"error": "not found"}, status=404)
         return _serve_audio_bytes(request, path.read_bytes())
-
-    # ---- MCP 扩展 ----
-

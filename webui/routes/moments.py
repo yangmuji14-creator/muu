@@ -1,23 +1,24 @@
-"""朋友圈（moments）路由域（模块化拆分，行为等价搬移）。"""
+"""朋友圈（moments）路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
 from aiohttp import web
+from loguru import logger
 
-from webui.routes.common import *  # noqa: F401,F403
+from webui.moments_poster import load_poster_config
+from webui.stores.moments_store import (
+    _MAX_POST_TEXT,
+    _MAX_REPLY_TEXT,
+    _MOMENT_ID_RE,
+    _REPLY_ID_RE,
+    _load_moments,
+    _moment_author_label,
+    _moment_now_iso,
+    _new_moment_id,
+    _new_reply_id,
+    _save_moments,
+)
+from webui.stores.settings_store import _load_settings, _save_settings
 
 
 def register(routes, app_components):
@@ -51,10 +52,6 @@ def register(routes, app_components):
             "likes": likes,
             "replies": replies,
         }
-
-    def _now_iso() -> str:
-        from datetime import datetime, timezone
-        return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
     @routes.get("/api/moments")
     async def list_moments(request):
@@ -98,7 +95,7 @@ def register(routes, app_components):
         moments.insert(0, {
             "id": _new_moment_id(),
             "author": author,
-            "timestamp": _now_iso(),
+            "timestamp": _moment_now_iso(),
             "text": text,
             "likes": [],
             "replies": [],
@@ -165,11 +162,10 @@ def register(routes, app_components):
         m = next((x for x in moments if x.get("id") == mid), None)
         if m is None:
             return web.json_response({"error": "not found"}, status=404)
-        now = _now_iso()
         r = {
             "id": _new_reply_id(),
             "author": "user",
-            "timestamp": now,
+            "timestamp": _moment_now_iso(),
             "text": text,
             "reply_to": reply_to,
         }
@@ -193,8 +189,6 @@ def register(routes, app_components):
             return web.json_response({"error": "reply not found"}, status=404)
         _save_moments(moments)
         return web.json_response({"ok": True})
-
-    # ---- 朋友圈自动发布（AI 自动发朋友圈）----
 
     def _poster_config() -> dict:
         return load_poster_config(_load_settings())
@@ -233,7 +227,7 @@ def register(routes, app_components):
         poster = getattr(app_components, "moments_poster", None)
         if poster is None:
             return web.json_response({"error": "自动发布器未启动"}, status=503)
-        poster._last_posted_at = None  # 重置间隔，强制本次发布
+        poster._last_posted_at = None
         published = await poster.publish_once(force=True)
         if not published:
             return web.json_response(
@@ -241,6 +235,3 @@ def register(routes, app_components):
                 status=400,
             )
         return web.json_response({"ok": True})
-
-    # ---- 插件管理（内置工具 + MCP 工具目录，只读）----
-

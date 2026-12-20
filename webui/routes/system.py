@@ -1,25 +1,38 @@
-"""系统与设置（健康/诊断/备份/设置）路由域（模块化拆分，行为等价搬移）。"""
+"""系统与设置（健康/诊断/备份/设置）路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import base64  # noqa: F401
-import html  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import io
+import json
+import tempfile
+import zipfile
+from pathlib import Path
 
-from webui.routes.common import *  # noqa: F401,F403
+from aiohttp import web
+from loguru import logger
+
+from core.config import CONFIG_DIR, DATA_DIR
+from core.runtime import run_diagnostics, sanitize_settings
+from core.storage.backup import (
+    BACKUP_FORMAT_VERSION,
+    BackupValidationError,
+    create_backup,
+    inspect_backup,
+    pending_restore_status,
+    schedule_restore,
+)
+from webui.schema import SETTINGS_SCHEMA, coerce_value
+from webui.stores import settings_store
+from webui.stores.common import STATIC_DIR
+from webui.stores.settings_store import (
+    _app_version,
+    _apply_live,
+    _current_values,
+    _installation_id,
+    _load_settings,
+    _persist_values,
+    _secret_manager,
+)
 
 MAX_BACKUP_UPLOAD_SIZE = 512 * 1024 * 1024
 
@@ -30,7 +43,7 @@ def register(routes, app_components):
         return run_diagnostics(
             app_components,
             data_dir=DATA_DIR,
-            config_dir=SETTINGS_PATH.parent,
+            config_dir=settings_store.SETTINGS_PATH.parent,
             settings=_load_settings(),
             secret_manager=_secret_manager(),
         )
@@ -39,10 +52,6 @@ def register(routes, app_components):
     async def index(_request):
         index_file = STATIC_DIR / "index.html"
         if index_file.exists():
-            # index.html 里引用的是带内容哈希的资源名 (index-XXXX.js/css)。
-            # 若被浏览器启发式缓存, 前端重新构建后它会指向已被删除的旧资源,
-            # 结果就是白屏 / 卡在"引导中…"。这里强制每次重新校验:
-            # 文件没变时服务端返回 304, 依然很快。
             return web.FileResponse(
                 index_file,
                 headers={"Cache-Control": "no-cache, must-revalidate"},
@@ -67,16 +76,6 @@ def register(routes, app_components):
             "runtime": runtime_metrics.snapshot(),
         })
 
-    # ---- 发现（朋友圈）routes ----
-
-    from webui.routes.moments import register as _register_moments
-    _register_moments(routes, app_components)
-    from webui.routes.plugins import register as _register_plugins
-    _register_plugins(routes, app_components)
-    from webui.routes.voice import register as _register_voice
-    _register_voice(routes, app_components)
-    from webui.routes.mcp import register as _register_mcp
-    _register_mcp(routes, app_components)
     @routes.get("/api/diagnostics")
     async def get_diagnostics(_request):
         """Run local checks without contacting model providers or exposing data."""
@@ -105,8 +104,6 @@ def register(routes, app_components):
             },
         )
 
-    from webui.routes.bootstrap import register as _register_bootstrap
-    _register_bootstrap(routes, app_components)
     @routes.get("/api/settings")
     async def get_settings(_request):
         return web.json_response({"values": _current_values()})
@@ -238,4 +235,3 @@ def register(routes, app_components):
             return web.json_response({"error": str(e)}, status=500)
 
         return web.json_response({"ok": True, "values": _current_values()})
-

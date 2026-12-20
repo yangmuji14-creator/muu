@@ -3,11 +3,11 @@
 将具体命令实现委托到子模块。
 """
 
-from core.chat.commands import system_cmds
-from core.chat.commands import stats_cmds
-from core.chat.commands import memory_cmds
-from core.chat.commands import persona_cmds
-from core.chat.commands import tool_cmds
+import core.chat.commands.memory_cmds as memory_cmds
+import core.chat.commands.persona_cmds as persona_cmds
+import core.chat.commands.stats_cmds as stats_cmds
+import core.chat.commands.system_cmds as system_cmds
+import core.chat.commands.tool_cmds as tool_cmds
 from loguru import logger
 
 

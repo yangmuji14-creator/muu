@@ -3,12 +3,14 @@
 多平台消息去抖：按平台 + 用户隔离，自动合并短时间内的连续消息后再处理。
 """
 
+from __future__ import annotations
+
 import asyncio
-import inspect
-import re
-from typing import TYPE_CHECKING
+from typing import Any
 
 from loguru import logger
+
+from adapters.segmenter import MessageSegmenter
 
 
 def _extract_account_id(user_id: str) -> str | None:
@@ -22,23 +24,27 @@ def _extract_account_id(user_id: str) -> str | None:
             return parts[1]
         return None
 
-if TYPE_CHECKING:
-    from core.app import AppComponents
-    from core.chat.pipeline import ChatPipeline
-    from adapters.manager import AdapterManager
-
 
 class DebounceState:
     """消息去抖状态（按 user_id 隔离，user_id 已含 platform/account_id）"""
 
-    def __init__(self, platform: str, user_id: str, timeout: float,
-                 pipeline: "ChatPipeline", app: "AppComponents", manager: "AdapterManager",
-                 persona_id: str, scope_id: str | None = None):
+    def __init__(
+        self,
+        platform: str,
+        user_id: str,
+        timeout: float,
+        pipeline: Any,
+        manager: Any,
+        persona_id: str,
+        scope_id: str | None = None,
+        *,
+        app: Any = None,  # backward-compat keyword arg (unused)
+    ):
+        del app
         self.platform = platform
         self.user_id = user_id
         self.timeout = timeout
         self.pipeline = pipeline
-        self.app = app
         self.manager = manager
         self.persona_id = persona_id
         self.scope_id = scope_id
@@ -63,7 +69,7 @@ class DebounceState:
             pass
 
     async def flush(self) -> None:
-        """立即处理队列中所有消息，并按空行分段发送"""
+        """立即处理队列中所有消息，并分段发送"""
         if not self.queue:
             return
         # 原子换队列：flush 等待 LLM 的数秒里新到的消息会进新队列，
@@ -75,16 +81,14 @@ class DebounceState:
             self._timer_task = None
         combined = "\n".join(pending)
         try:
-            kwargs = {}
-            try:
-                parameters = inspect.signature(self.pipeline.process).parameters
-            except (TypeError, ValueError):
-                parameters = {}
-            if self.scope_id and "scope_id" in parameters:
-                kwargs["scope_id"] = self.scope_id
-            reply, _ = await self.pipeline.process(
-                self.user_id, combined, self.persona_id, **kwargs,
-            )
+            if self.scope_id:
+                reply, _ = await self.pipeline.process(
+                    self.user_id, combined, self.persona_id, scope_id=self.scope_id,
+                )
+            else:
+                reply, _ = await self.pipeline.process(
+                    self.user_id, combined, self.persona_id,
+                )
             account_id = _extract_account_id(self.user_id)
             adapter = self.manager.get(self.platform, account_id)
             if adapter:
@@ -95,40 +99,17 @@ class DebounceState:
             )
 
 
-async def _send_segments(adapter, user_id: str, reply: str) -> None:
-    """将回复分段发送，自动控制总段数不超过6段"""
-    raw = re.split(r'(。|！|？|，|\n|\.|\!|\?|,)', reply)
-    sentences = []
-    i = 0
-    while i < len(raw):
-        if i + 1 < len(raw):
-            delim = raw[i + 1]
-            if delim in ("，", ","):
-                sentence = raw[i].strip()
-            else:
-                sentence = (raw[i] + delim).strip()
-            i += 2
-        else:
-            sentence = raw[i].strip()
-            i += 1
-        if sentence:
-            sentences.append(sentence)
-
-    group_size = max(1, (len(sentences) + 5) // 6)
-    segments = []
-    for j in range(0, len(sentences), group_size):
-        segment = "".join(sentences[j:j + group_size])
-        if segment.strip():
-            segments.append(segment.strip())
-
+async def _send_segments(adapter: Any, user_id: str, reply: str) -> None:
+    """将回复分段发送，自动控制总段数不超过 6 段"""
+    segments = MessageSegmenter.split_bounded(reply)
     if not segments:
-        segments = [reply]
-
+        return
     try:
-        for idx, seg in enumerate(segments):
-            await adapter.send(user_id, seg)
-            if idx < len(segments) - 1:
-                await asyncio.sleep(0.8)
+        await MessageSegmenter.send_segments(
+            segments,
+            lambda seg: adapter.send(user_id, seg),
+            fixed_delay=MessageSegmenter.DEFAULT_DELAY_SECONDS,
+        )
     except Exception as e:
         logger.error(f"Debounce segment send failed: {e}")
 
@@ -136,15 +117,34 @@ async def _send_segments(adapter, user_id: str, reply: str) -> None:
 class DebounceManager:
     """统一消息去抖管理器"""
 
-    def __init__(self, timeout: float, pipeline, app, manager):
+    def __init__(
+        self,
+        timeout: float,
+        pipeline: Any,
+        manager: Any = None,
+        _legacy_manager: Any = None,
+        *,
+        app: Any = None,  # backward-compat keyword arg (unused)
+    ):
+        del app
+        # Backward compatibility:
+        #   New signature:  DebounceManager(timeout, pipeline, manager)
+        #   Old positional: DebounceManager(timeout, pipeline, app, manager)
+        #   Old keyword:    DebounceManager(timeout=..., pipeline=..., app=None, manager=...)
+        actual_manager = _legacy_manager if _legacy_manager is not None else manager
         self.timeout = timeout
         self.pipeline = pipeline
-        self.app = app
-        self.manager = manager
+        self.manager = actual_manager
         self._states: dict[str, DebounceState] = {}
 
-    async def add_message(self, platform: str, user_id: str, text: str,
-                          persona_id: str, scope_id: str | None = None) -> None:
+    async def add_message(
+        self,
+        platform: str,
+        user_id: str,
+        text: str,
+        persona_id: str,
+        scope_id: str | None = None,
+    ) -> None:
         """添加消息到去抖队列
 
         Args:
@@ -157,9 +157,13 @@ class DebounceManager:
         state_key = scope_id or user_id
         if state_key not in self._states:
             self._states[state_key] = DebounceState(
-                platform, user_id, self.timeout,
-                self.pipeline, self.app, self.manager,
-                persona_id=persona_id, scope_id=scope_id,
+                platform,
+                user_id,
+                self.timeout,
+                self.pipeline,
+                self.manager,
+                persona_id=persona_id,
+                scope_id=scope_id,
             )
         else:
             state = self._states[state_key]

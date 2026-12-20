@@ -6,12 +6,24 @@
 import json
 import re
 from html import escape
-from typing import TYPE_CHECKING
+from typing import Any, Protocol
 
 from loguru import logger
 
-if TYPE_CHECKING:
-    from core.chat.pipeline import ChatPipeline
+
+class ToolPipelineProtocol(Protocol):
+    """Minimal pipeline interface required by call_llm_with_tools."""
+
+    _tool_registry: Any
+
+    async def _llm_call(
+        self,
+        messages: Any,
+        system_prompt: str,
+        on_token: Any = None,
+        on_event: Any = None,
+        max_tokens: int | None = None,
+    ) -> str: ...
 
 # 工具调用正则：从 LLM 回复中解析工具调用
 # 格式：【工具调用：工具名(参数名="值", 参数名2="值2")】
@@ -272,7 +284,7 @@ async def _execute_mcp_tool(mcp_manager, tool_name: str, params: dict):
 
 
 async def call_llm_with_tools(
-    pipeline: "ChatPipeline",
+    pipeline: ToolPipelineProtocol,
     messages,
     system_prompt: str,
     on_token=None,

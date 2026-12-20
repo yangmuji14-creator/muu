@@ -1,23 +1,20 @@
-"""首次引导路由域（模块化拆分，行为等价搬移）。"""
+"""首次引导路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import os
 
-from webui.routes.common import *  # noqa: F401,F403
+from aiohttp import web
+from loguru import logger
+
+from core.config import DEFAULT_PERSONA_ID
+from core.llm.catalog import get_provider_spec, public_provider_catalog
+from core.llm.config_service import sync_active_llm
+from core.llm.diagnostics import discover_models, test_provider_connection
+from core.security import model_secret_ref, protect_config_secret
+from webui.stores import settings_store
+from webui.stores.common import PERSONA_ONBOARDING_DEFAULTS
+from webui.stores.settings_store import _load_settings, _save_settings, _secret_manager
 
 
 def register(routes, app_components):
@@ -117,13 +114,9 @@ def register(routes, app_components):
         registry = getattr(app_components, "registry", None)
         if registry is not None and hasattr(registry, "load_config"):
             try:
-                registry.load_config(SETTINGS_PATH)
-                handler = getattr(app_components, "handler", None)
-                if handler is not None and hasattr(handler, "activate_default_model"):
-                    handler.activate_default_model()
-                vision = getattr(app_components, "vision_manager", None)
-                if vision is not None and hasattr(vision, "update_main_model"):
-                    vision.update_main_model(registry.get())
+                registry.load_config(settings_store.SETTINGS_PATH)
+                new_llm = registry.get() if hasattr(registry, "get") else None
+                sync_active_llm(app_components, new_llm, call_activate=True)
             except Exception as e:
                 logger.warning(f"WebUI bootstrap registry reload failed: {e}")
                 return web.json_response({"ok": True, "restart_required": True, "model": provider})
@@ -158,4 +151,3 @@ def register(routes, app_components):
         settings.setdefault("advanced", {})["persona_onboarding_completed"] = True
         _save_settings(settings)
         return web.json_response({"ok": True, "persona": {"id": updated.id, "name": updated.name}})
-

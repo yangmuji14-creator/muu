@@ -1,23 +1,16 @@
-"""MCP 扩展路由域（模块化拆分，行为等价搬移）。"""
+"""MCP 扩展路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
 from aiohttp import web
+from loguru import logger
 
-from webui.routes.common import *  # noqa: F401,F403
+from core.config import CONFIG_DIR
+from webui.stores.mcp_config import (
+    _load_mcp_servers,
+    _sanitize_mcp_server,
+    _save_mcp_servers,
+)
 
 
 def register(routes, app_components):
@@ -116,8 +109,6 @@ def register(routes, app_components):
             return web.json_response({"error": str(exc)}, status=500)
         return web.json_response({"ok": True, "connected": connected})
 
-    # ---- MCP per-server 控制 ----
-
     def _mcp_mgr_or_503():
         mcp = getattr(app_components, "mcp_manager", None)
         if mcp is None:
@@ -203,4 +194,3 @@ def register(routes, app_components):
         return web.json_response({
             "tools": [{"name": t.name, "description": t.description} for t in tools],
         })
-

@@ -220,15 +220,24 @@ class ChatPipeline:
     def set_llm(self, llm) -> None:
         """Activate or replace the runtime model without rebuilding user state."""
         self._llm = llm
-        self._enricher._llm = llm
+        if self._enricher is not None:
+            self._enricher._llm = llm
         if self._dialogue_thinker is None:
-            self._dialogue_thinker = DialogueThinker(llm=llm)
+            if llm is not None:
+                self._dialogue_thinker = DialogueThinker(llm=llm)
         else:
             self._dialogue_thinker.set_llm(llm)
-        self._enricher._dialogue_thinker = self._dialogue_thinker
-        if self._topic_tracker is None:
+        if self._enricher is not None:
+            self._enricher._dialogue_thinker = self._dialogue_thinker
+        if self._topic_tracker is None and llm is not None:
             self._topic_tracker = TopicTracker()
-            self._context_assembler._topic_tracker = self._topic_tracker
+            if self._context_assembler is not None:
+                self._context_assembler._topic_tracker = self._topic_tracker
+        if self._persona_checker is not None:
+            if hasattr(self._persona_checker, "set_llm"):
+                self._persona_checker.set_llm(llm)
+            elif hasattr(self._persona_checker, "_llm"):
+                self._persona_checker._llm = llm
 
     # ---- 主入口 ----
 

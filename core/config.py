@@ -110,6 +110,11 @@ def load_advanced() -> dict:
         "proactive_quiet_minutes": 15,
         # 自动从对话提取长期记忆。后台执行, 不阻塞回复; 关掉会让长期记忆基本空转。
         "auto_extract_memory": True,
+        # 记忆子系统优化模块开关（默认保守关闭以保持确定性行为，可按需开启）
+        "memory_use_lite_embedder": False,
+        "memory_use_dynamic_gate": False,
+        "memory_use_causal_linker": False,
+        "memory_use_lifecycle_manager": False,
         "brain_enabled": True,
         "brain_max_tokens": 1000,
         "brain_runtime_tokens": 300,

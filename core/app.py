@@ -16,6 +16,7 @@ from loguru import logger
 from core.config import (
     ROOT,
     CONFIG_DIR,
+    DATA_DIR,
     load_advanced,
     DEFAULT_PERSONA_ID,
     build_wechat_uid,
@@ -87,6 +88,9 @@ def _warm_memory_vectors(memory_mgr: MemoryManager) -> None:
     threading.Thread(target=_worker, name="memory-vector-backfill", daemon=True).start()
 
 
+_UNSET = object()
+
+
 @dataclass
 class AppComponents:
     """持有所有初始化后的组件"""
@@ -108,6 +112,14 @@ class AppComponents:
     brain: BrainCoordinator | None = None
     mcp_manager: MCPManager | None = None
     vision_manager: VisionManager | None = None
+    # 核心消息管线（在 build_all 中直接指向 handler.pipeline，避免外部动态挂载）
+    pipeline: Any = None
+    # 表情包服务（由 WebUI 或调用方按需注入）
+    sticker_service: Any = None
+    # 统一消息去抖管理器（由 run_with_adapters / run_web 注入）
+    debounce_manager: Any = None
+    # 朋友圈自动发布器（由 WebUI 按需注入）
+    moments_poster: Any = None
     # AdapterManager 实例（由 run_with_adapters 或 run_web 注入）。
     # 用 Any 避免顶层循环导入；webui/server.py 通过 getattr 访问。
     adapter_manager: Any = None
@@ -116,21 +128,178 @@ class AppComponents:
     # Per-scope 串行执行锁（Web / WeChat 共用）
     scope_registry: Any = None
 
+    def refresh_active_llm(
+        self,
+        llm: Any = _UNSET,
+        *,
+        multimodal_declared: str | None = None,
+    ) -> Any:
+        """统一主模型热切换总线：将新模型（或 None）同步到所有运行中子系统。
+
+        Args:
+            llm: 新的主模型实例；省略（_UNSET）时从 self.registry.get() 解析
+                 （注册表为空或 KeyError/ValueError 时解析为 None）。
+            multimodal_declared: 可选多模态声明覆盖（auto / yes / no）。
+
+        Returns:
+            最终生效的 LLM 实例（可能为 None）。
+        """
+        if llm is _UNSET:
+            llm = None
+            if self.registry is not None:
+                available = getattr(self.registry, "available_models", None)
+                if available is None or available:
+                    try:
+                        llm = self.registry.get()
+                    except (ValueError, KeyError):
+                        llm = None
+
+        # 1. ChatPipeline 及其子组件（_enricher / _dialogue_thinker / _persona_checker）
+        pipeline = self.pipeline or getattr(self.handler, "pipeline", None)
+        if pipeline is not None:
+            if hasattr(pipeline, "set_llm"):
+                pipeline.set_llm(llm)
+            else:
+                if hasattr(pipeline, "_llm"):
+                    pipeline._llm = llm
+                enricher = getattr(pipeline, "_enricher", None)
+                if enricher is not None and hasattr(enricher, "_llm"):
+                    enricher._llm = llm
+                thinker = getattr(pipeline, "_dialogue_thinker", None)
+                if thinker is not None:
+                    if hasattr(thinker, "set_llm"):
+                        thinker.set_llm(llm)
+                    elif hasattr(thinker, "_llm"):
+                        thinker._llm = llm
+                checker = getattr(pipeline, "_persona_checker", None)
+                if checker is not None:
+                    if hasattr(checker, "set_llm"):
+                        checker.set_llm(llm)
+                    elif hasattr(checker, "_llm"):
+                        checker._llm = llm
+
+        # 2. 情绪分析器
+        if self.llm_emotion_analyzer is not None and hasattr(self.llm_emotion_analyzer, "set_llm"):
+            self.llm_emotion_analyzer.set_llm(llm)
+
+        # 3. 视觉管理器
+        vision = self.vision_manager
+        if vision is not None:
+            declared = multimodal_declared
+            if declared is None and llm is not None:
+                declared = getattr(llm, "multimodal_declared", None)
+            if hasattr(vision, "update_main_model"):
+                try:
+                    sig_params = inspect.signature(vision.update_main_model).parameters
+                    if "multimodal_declared" in sig_params:
+                        vision.update_main_model(llm, multimodal_declared=declared)
+                    else:
+                        vision.update_main_model(llm)
+                        if declared is not None and hasattr(vision, "set_multimodal_declared"):
+                            vision.set_multimodal_declared(declared)
+                except (TypeError, ValueError):
+                    vision.update_main_model(llm)
+            elif hasattr(vision, "_main_model"):
+                vision._main_model = llm
+                if declared is not None and hasattr(vision, "set_multimodal_declared"):
+                    vision.set_multimodal_declared(declared)
+
+        # 4. 记忆管理器（LLM 重要度评分）
+        if self.memory_mgr is not None and hasattr(self.memory_mgr, "set_llm"):
+            self.memory_mgr.set_llm(llm)
+
+        # 5. 人生总结 / 日记生成（保留既有 memory_mgr / mood_engine）
+        if self.life_summary is not None and hasattr(self.life_summary, "configure_diary_generation"):
+            existing_persona = getattr(self.life_summary, "_persona_loader", None)
+            existing_mem = getattr(self.life_summary, "_memory_mgr", None)
+            existing_mood = getattr(self.life_summary, "_mood_engine", None)
+            self.life_summary.configure_diary_generation(
+                llm=llm,
+                persona_loader=self.persona_loader if self.persona_loader is not None else existing_persona,
+                memory_mgr=existing_mem if existing_mem is not None else self.memory_mgr,
+                mood_engine=existing_mood if existing_mood is not None else self.mood_manager,
+            )
+
+        # 6. 主动消息生成器
+        if self.proactive is not None and hasattr(self.proactive, "set_llm_generator"):
+            if llm is not None and hasattr(llm, "chat"):
+                async def _proactive_generate(
+                    system_prompt: str,
+                    user_prompt: str,
+                    max_tokens: int = 200,
+                    temperature: float = 0.95,
+                    _llm=llm,
+                ) -> str:
+                    response = await _llm.chat(
+                        messages=[{"role": "user", "content": user_prompt}],
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    return getattr(response, "content", "") or ""
+                self.proactive.set_llm_generator(_proactive_generate)
+            else:
+                self.proactive.set_llm_generator(None)
+
+        # 7. 朋友圈发布器
+        poster = self.moments_poster
+        if poster is not None:
+            if llm is not None and hasattr(llm, "chat"):
+                async def _poster_generate(
+                    system_prompt: str,
+                    user_prompt: str,
+                    max_tokens: int = 400,
+                    temperature: float = 0.95,
+                    _llm=llm,
+                ) -> str:
+                    resp = await _llm.chat(
+                        messages=[{"role": "user", "content": user_prompt}],
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    return getattr(resp, "content", "") or ""
+                poster._generate_fn = _poster_generate
+            else:
+                poster._generate_fn = None
+
+        # 8. 已注册外部适配器（如 WeChatAdapter._main_model）
+        adapter_manager = self.adapter_manager
+        if adapter_manager is not None:
+            if hasattr(adapter_manager, "list_adapters"):
+                adapters = adapter_manager.list_adapters()
+            else:
+                adapters = list((getattr(adapter_manager, "_adapters", None) or {}).values())
+            for adapter in adapters:
+                if hasattr(adapter, "_main_model"):
+                    try:
+                        adapter._main_model = llm
+                    except Exception:
+                        pass
+
+        return llm
+
 
 class ComponentBuilder:
     """组件构建器 — 按领域分组创建逻辑"""
 
-    def __init__(self, root: Path, config: dict):
-        self.root = root
-        self.config = config
-        self._data_dir = str(root / "data")
+    def __init__(self, root: Path | None = None, config: dict | None = None, data_dir: str | Path | None = None):
+        self.root = Path(root) if root is not None else ROOT
+        self.config = config if config is not None else {}
+        if data_dir is not None:
+            self._data_path = Path(data_dir)
+        elif root is None or self.root == ROOT:
+            self._data_path = DATA_DIR
+        else:
+            self._data_path = self.root / "data"
+        self._data_dir = str(self._data_path)
 
     # ---- 存储层 ----
 
     def build_memory(self) -> tuple[MemoryManager, ChatHistoryStorage]:
         """创建记忆系统组件"""
         embedder = SentenceTransformerEmbedder()
-        vector_store = VectorStore(get_db_path(self.root / "data"))
+        vector_store = VectorStore(get_db_path(self._data_path))
         memory_mgr = MemoryManager(
             self._data_dir, embedder=embedder, vector_store=vector_store,
         )
@@ -149,7 +318,7 @@ class ComponentBuilder:
     def build_unified_storage(self) -> UnifiedAffectionStorage:
         """创建亲密度统一存储，并迁移旧版数据"""
         storage = UnifiedAffectionStorage(self._data_dir)
-        json_path = self.root / "data" / "relationships.json"
+        json_path = self._data_path / "relationships.json"
         if json_path.exists():
             try:
                 migrated = migrate_from_legacy(storage, json_path)
@@ -165,7 +334,7 @@ class ComponentBuilder:
         return PersonaLoader(CONFIG_DIR / "personas.json")
 
     def build_conversation_store(self) -> ConversationStore:
-        return ConversationStore(self.root / "data" / "conversations.json")
+        return ConversationStore(self._data_path / "conversations.json")
 
     def build_personality(self) -> PersonalityEngine:
         return PersonalityEngine(self._data_dir)
@@ -261,7 +430,7 @@ class ComponentBuilder:
 
     def build_all(self) -> AppComponents:
         """创建所有组件并组装"""
-        consolidate_legacy_databases(self.root / "data")
+        consolidate_legacy_databases(self._data_path)
         registry = init_registry(CONFIG_DIR / "settings.json")
         memory_mgr, chat_history = self.build_memory()
         persona_loader = self.build_persona()
@@ -345,6 +514,7 @@ class ComponentBuilder:
             life_summary=life_summary, unified_storage=unified_storage,
             handler=handler, advanced_config=self.config, brain=brain,
             mcp_manager=mcp_manager, vision_manager=vision_manager,
+            pipeline=handler.pipeline,
             scope_registry=scope_registry,
         )
         handler._app = components
@@ -363,9 +533,6 @@ def create_components(data_dir: str | Path | None = None) -> AppComponents:
     root = ROOT if data_dir is None else Path(data_dir)
     config = load_advanced()
     return ComponentBuilder(root, config).build_all()
-
-
-from adapters.debounce import DebounceManager, DebounceState  # noqa: F401 — used in run_with_adapters
 
 
 def _build_wechat_adapters(advanced_config: dict) -> list["WeChatAdapter"]:
@@ -652,260 +819,8 @@ def make_message_handler(app, pipeline, debounce):
 
 
 async def run_with_adapters(app: AppComponents, platforms: list[str]) -> None:
-    """启动多平台适配器模式
+    """启动多平台适配器模式（委托给 adapters.cli_runner.run_with_adapters）。"""
+    from adapters.cli_runner import run_with_adapters as _run_with_adapters
 
-    所有平台共享同一个 ChatPipeline，支持消息去抖合并。
-    CLI 保留流式输出、命令处理等完整体验。
-    """
-    from adapters import AdapterManager
-    from adapters.cli import CLIAdapter
-    from adapters.wechat import WeChatAdapter
-    from adapters.api import APIAdapter
-    from adapters.base import AdapterConfig
-    from core.chat.commands import Colors, CommandHandler
-    from core.chat.display import (
-        spinner_task, print_reply_token, print_rel_change,
-        get_welcome_message, SessionStats,
-    )
-
-    manager = AdapterManager()
-    # 注入到 AppComponents，供 webui/server.py 的 /api/wechat/* 路由查询真实运行状态
-    app.adapter_manager = manager
-
-    # 共享 pipeline（从 ChatHandler 复用）
-    pipeline = app.handler.pipeline
-    try:
-        raw_debounce = app.advanced_config.get("debounce_seconds", 3)
-        debounce_seconds = float(3 if raw_debounce is None else raw_debounce)
-    except (TypeError, ValueError):
-        debounce_seconds = 3.0
-
-    # 统一去抖管理器
-    debounce = DebounceManager(max(0.0, debounce_seconds), pipeline, app, manager)
-
-    # 注册 CLI（始终启用）
-    cli = CLIAdapter()
-    manager.register(cli)
-
-    def _safe_default_model():
-        if app.registry is None:
-            return None
-        try:
-            available = getattr(app.registry, "available_models", None)
-            if available is not None and not available:
-                return None
-            return app.registry.get()
-        except Exception:
-            return None
-
-    # 注册指定平台
-    for platform in platforms:
-        if platform == "wechat":
-            default_model = _safe_default_model()
-            for adapter in _build_wechat_adapters(app.advanced_config):
-                adapter._main_model = default_model
-                manager.register(adapter, account_id=adapter.account_id)
-        elif platform == "api":
-            manager.register(APIAdapter())
-
-    # 设置消息处理回调（给 WeChat 等外部平台使用）
-    # make_message_handler 是模块级工厂函数（见上方），CLI/Web 模式共用
-    manager.set_message_handler(make_message_handler(app, pipeline, debounce))
-
-    # 启动所有适配器
-    await manager.start_all()
-
-    # 连接 MCP Servers
-    if app.mcp_manager:
-        connected = await app.mcp_manager.load_and_connect(CONFIG_DIR)
-        if connected > 0:
-            logger.info(f"MCP: {connected} server(s) connected, "
-                        f"{app.mcp_manager.tools_count} tools available")
-
-    # ---- CLI 用户信息 ----
-    user_id = "local_user"
-    cli_persona_id = getattr(
-        app.handler, "current_persona_id", DEFAULT_PERSONA_ID,
-    )
-    cli_scope_id = build_memory_scope_uid(user_id, cli_persona_id, "cli")
-    persona = app.persona_loader.get(cli_persona_id)
-    persona_name = persona.name if persona else "慕"
-
-    # 会话统计
-    stats = SessionStats()
-    stats.start_level = int(app.unified_storage.get_level(
-        cli_scope_id, persona_id=cli_persona_id,
-    ))
-    last_reply = [""]
-
-    # CLI 斜杠命令处理器（本地处理，不走 pipeline）
-    cli_commands = CommandHandler(app.handler)
-
-    active_model = _safe_default_model()
-    model_label = getattr(active_model, "model_name", None) or "未配置"
-    logger.info(f"多平台模式已启动: {platforms}")
-    logger.info(f"模型: {model_label}")
-    logger.info(f"人设: {persona_name}")
-
-    # 欢迎语
-    welcome = get_welcome_message(persona, stats.start_level)
-    print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {welcome}")
-    print(f"{Colors.DIM}输入 /help 查看可用命令{Colors.RESET}")
-    if debounce_seconds > 0:
-        print(f"{Colors.DIM}消息累积: 输入后 {debounce_seconds} 秒内可继续输入，合并后一起发送{Colors.RESET}")
-    print()
-
-    # CLI 消息去抖队列
-    cli_message_queue: list[str] = []
-    last_cli_input_at: float | None = None
-
-    async def _run_cli_turn(text: str, *, clear_spinner: bool = False) -> None:
-        first_token = [True]
-        spinner_stop = asyncio.Event()
-
-        def _on_token(token: str):
-            last_reply[0] += token
-            if first_token[0]:
-                spinner_stop.set()
-                if clear_spinner:
-                    print(f"\r{' ' * 50}\r", end="", flush=True)
-                print_reply_token(persona_name, token, True)
-                first_token[0] = False
-            else:
-                print_reply_token(persona_name, token, False)
-
-        spinner = asyncio.create_task(
-            spinner_task(spinner_stop, persona_name)
-        )
-        try:
-            reply, rel_level = await pipeline.process(
-                user_id, text, cli_persona_id,
-                on_token=_on_token,
-                scope_id=cli_scope_id,
-            )
-        finally:
-            if not spinner_stop.is_set():
-                spinner_stop.set()
-            spinner.cancel()
-            try:
-                await spinner
-            except asyncio.CancelledError:
-                pass
-
-        stats.end_level = rel_level
-        if first_token[0]:
-            print(f"\n{Colors.MAGENTA}{persona_name}:{Colors.RESET} {reply}")
-        else:
-            print()
-        print_rel_change(rel_level)
-        last_reply[0] = ""
-
-    # ========== 主循环 ==========
-    try:
-        while True:
-            # 计算本次非阻塞读取超时：有待去抖消息时尊重 debounce_seconds，
-            # 否则保持短超时以响应退出信号，且绝不传入 <= 0 的超时值。
-            if cli_message_queue and debounce_seconds > 0 and last_cli_input_at is not None:
-                remaining = debounce_seconds - (time.monotonic() - last_cli_input_at)
-                if remaining <= 0:
-                    user_input = None
-                else:
-                    user_input = await cli.get_input(timeout=min(0.5, remaining))
-            else:
-                user_input = await cli.get_input(timeout=0.5)
-
-            if user_input is not None:
-                cli_persona_id = getattr(
-                    app.handler, "current_persona_id", DEFAULT_PERSONA_ID,
-                )
-                cli_scope_id = build_memory_scope_uid(
-                    user_id, cli_persona_id, "cli",
-                )
-                persona = app.persona_loader.get(cli_persona_id)
-                persona_name = persona.name if persona else "AI"
-                if user_input.strip().lower() in ("/quit", "quit"):
-                    logger.info("用户请求退出")
-                    break
-
-                # 斜杠命令
-                if user_input.startswith("/"):
-                    previous_persona_id = getattr(
-                        app.handler, "current_persona_id", DEFAULT_PERSONA_ID,
-                    )
-                    result = await cli_commands.handle(
-                        user_input, user_id, persona_name
-                    )
-                    if result == "quit":
-                        break
-                    if result is True:
-                        current_persona_id = getattr(
-                            app.handler, "current_persona_id", DEFAULT_PERSONA_ID,
-                        )
-                        if current_persona_id != previous_persona_id:
-                            if cli_message_queue:
-                                cli_message_queue.clear()
-                                last_cli_input_at = None
-                                print(
-                                    f"  {Colors.DIM}已丢弃切换前尚未发送的消息，避免写入新角色会话{Colors.RESET}"
-                                )
-                        continue
-
-                # 不用去抖
-                if debounce_seconds <= 0:
-                    stats.message_count += 1
-                    await _run_cli_turn(user_input, clear_spinner=False)
-                    continue
-
-                # 加入 CLI 去抖队列
-                cli_message_queue.append(user_input)
-                last_cli_input_at = time.monotonic()
-                count = len(cli_message_queue)
-                if count == 1:
-                    print(f"  {Colors.DIM}⏳ 等待更多消息...（{debounce_seconds} 秒后发送）{Colors.RESET}", flush=True)
-                else:
-                    print(f"  {Colors.DIM}✓ 已收集 {count} 条消息，继续输入或等待发送{Colors.RESET}", flush=True)
-
-            else:
-                # 超时 — 仅当去抖窗口到期才发送累积的 CLI 消息
-                if cli_message_queue and (
-                    debounce_seconds <= 0
-                    or last_cli_input_at is None
-                    or (time.monotonic() - last_cli_input_at) >= debounce_seconds
-                ):
-                    count = len(cli_message_queue)
-                    combined = "\n".join(cli_message_queue)
-                    cli_message_queue = []
-                    last_cli_input_at = None
-                    stats.message_count += count
-                    await _run_cli_turn(combined, clear_spinner=True)
-
-    except KeyboardInterrupt:
-        pass
-    finally:
-        # 刷新所有去抖队列并回收后台资源
-        try:
-            await debounce.flush_all()
-        except Exception as e:
-            logger.warning(f"Debounce flush_all failed: {e}")
-        try:
-            await manager.stop_all()
-        except Exception as e:
-            logger.warning(f"Adapter stop_all failed: {e}")
-        if hasattr(pipeline, "shutdown"):
-            try:
-                await pipeline.shutdown()
-            except Exception as e:
-                logger.warning(f"Pipeline shutdown failed: {e}")
-        if app.mcp_manager is not None and hasattr(app.mcp_manager, "disconnect_all"):
-            try:
-                await app.mcp_manager.disconnect_all()
-            except Exception as e:
-                logger.warning(f"MCP disconnect_all failed: {e}")
-
-        # 退出总结
-        stats.end_level = int(app.unified_storage.get_level(
-            cli_scope_id, persona_id=cli_persona_id,
-        ))
-        print(stats.summary(persona_name))
-        logger.info("所有适配器已停止")
+    await _run_with_adapters(app, platforms)
 

@@ -13,13 +13,14 @@
 import json
 import sqlite3
 import threading
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
+
+from core.storage.db import get_connection, get_db, get_db_path
 
 
 @dataclass
@@ -64,7 +65,6 @@ class RelationshipEventStorage:
     """关系事件持久化"""
 
     def __init__(self, data_dir: str | Path):
-        from core.storage.db import get_db_path
         self._db_path = get_db_path(data_dir)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
@@ -72,14 +72,14 @@ class RelationshipEventStorage:
 
     @property
     def _conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            from core.storage.db import open_db
-            self._local.conn = open_db(self._db_path)
-        return self._local.conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(conn, "_closed", False):
+            conn = get_connection(self._db_path)
+            self._local.conn = conn
+        return conn
 
     def _init_db(self):
-        from core.storage.db import open_db
-        with closing(open_db(self._db_path)) as conn, conn:
+        with get_db(self._db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS relationship_events (
                     id          TEXT PRIMARY KEY,
@@ -100,21 +100,33 @@ class RelationshipEventStorage:
                 CREATE INDEX IF NOT EXISTS idx_re_events_type
                 ON relationship_events(event_type)
             """)
-            conn.commit()
 
     def save(self, event: RelationshipEvent) -> None:
-        self._conn.execute(
-            """INSERT OR REPLACE INTO relationship_events
-               (id, user_id, event_type, title, description, importance, tags, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event.id, event.user_id, event.event_type, event.title,
-                event.description, event.importance,
-                json.dumps(event.tags, ensure_ascii=False),
-                event.created_at,
-            ),
-        )
-        self._conn.commit()
+        with get_db(self._db_path) as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO relationship_events
+                   (id, user_id, event_type, title, description, importance, tags, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event.id, event.user_id, event.event_type, event.title,
+                    event.description, event.importance,
+                    json.dumps(event.tags, ensure_ascii=False),
+                    event.created_at,
+                ),
+            )
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
 
     def load_by_user(self, user_id: str, limit: int = 50) -> list[RelationshipEvent]:
         cur = self._conn.execute(

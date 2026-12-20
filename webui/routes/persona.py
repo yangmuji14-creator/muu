@@ -1,26 +1,21 @@
-"""人设与会话路由域（模块化拆分，行为等价搬移）。"""
+"""人设与会话路由域。"""
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
-import base64  # noqa: F401
-import html  # noqa: F401
-import io  # noqa: F401
-import inspect  # noqa: F401
-import json  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import secrets  # noqa: F401
-import tempfile  # noqa: F401
-import threading  # noqa: F401
-import uuid  # noqa: F401
-import zipfile  # noqa: F401
-from pathlib import Path  # noqa: F401
-from loguru import logger  # noqa: F401
-from aiohttp import web
+import re
+import uuid
 
-from webui.routes.common import *  # noqa: F401,F403
-from webui.routes.state_scope import _storage_user_id_from_binding
+from aiohttp import web
+from loguru import logger
+
+from core.config import DEFAULT_PERSONA_ID
+from core.persona.models import Persona
+from webui.stores.common import AVATAR_DIR
+from webui.stores.state_scope import (
+    _memory_scope_from_conversation,
+    _storage_user_id_from_binding,
+)
+from webui.stores.wechat_accounts import _get_wechat_accounts_config
 
 _PERSONA_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 AVATAR_CONTENT_TYPE_EXT = {
@@ -38,17 +33,7 @@ def _is_valid_persona_id(persona_id: str) -> bool:
 def register(routes, app_components):
     @routes.get("/api/persona")
     async def list_personas(_request):
-        """返回人设列表。
-
-        除 id/name/avatar 外附带几条**只读摘要**（age/gender/occupation/
-        personality/relationship_level/background），供通讯录名单渲染副标题。
-        这些字段本来就在 USER_FIELDS 里、`/api/persona/{id}` 也会全量返回，
-        这里只是提前给列表用，不引入新的敏感数据。
-
-        为什么加：名单页原来每行只有一个名字，两个人设的通讯录看起来像
-        一张空表 —— 有摘要才能在这一行里把「她是谁」说清楚，也才有信息
-        判断该点哪一条。
-        """
+        """返回人设列表。"""
         try:
             personas = app_components.persona_loader.list_all()
             items = []
@@ -77,21 +62,7 @@ def register(routes, app_components):
     # /api/persona/{persona_id} 之前，否则会被动态路由吞掉。
     @routes.get("/api/persona/tags")
     async def get_persona_tags(_request):
-        """返回性格标签选择器所需的全部元数据。
-
-        数据源 config/persona_tags.json —— 与 CLI setup_wizard 共用同一份。
-
-        返回：
-          tags          标签名列表（保持文件顺序，前端 chip 的排列顺序）
-          specs         每个标签的三句草稿 + 硬规则，供「点选 → 预览」用
-          max_tags      多选上限（后端与前端读同一个数字，不各写一份）
-          mutex_groups  互斥对，前端据此自动取消勾选
-          version       schema 版本；1 表示标签只有字段没有草稿，前端应隐藏预览区
-
-        为什么一次给全：标签选择器需要「名字 + 说明 + 上限 + 互斥」四样东西
-        才能把「点一下就知道会发生什么」做出来。分成四个接口只会让前端在
-        打开弹窗时打四次请求，且中途失败会留下半截状态。
-        """
+        """返回性格标签选择器所需的全部元数据。"""
         try:
             from core.persona.tags import (
                 is_v2,
@@ -118,19 +89,7 @@ def register(routes, app_components):
 
     @routes.post("/api/persona/tags/preview")
     async def preview_persona_tags(request):
-        """把选中的标签翻译成三组可编辑草稿，**不落库**。
-
-        body: {"tags": ["温柔", "细心"]}
-
-        返回 speaking / emotion / relationship 三段完整的中文句子，加
-        hard_rules、命中的互斥组 conflicts、不认识的标签 unknown、超上限
-        被截掉的 truncated。
-
-        交互契约：前端拿这三段填进 textarea，用户可以改；提交建人时把改过的
-        文本随 body 一起发回来，由 `drafts` 字段直接写入，**不再走标签翻译**。
-        这样「标签」只是降低填写门槛的草稿生成器，最终落库的永远是用户看见
-        并确认过的那句话。
-        """
+        """把选中的标签翻译成三组可编辑草稿，**不落库**。"""
         try:
             body = await request.json()
         except Exception:
@@ -138,13 +97,13 @@ def register(routes, app_components):
         if not isinstance(body, dict):
             return web.json_response({"error": "invalid JSON"}, status=400)
         try:
-            from core.persona.tags import preview_persona_tags
+            from core.persona.tags import preview_persona_tags as _preview_tags
 
             tags = body.get("tags") or []
             if not isinstance(tags, list):
                 tags = [tags]
             tags = [str(t).strip() for t in tags if str(t).strip()]
-            return web.json_response(preview_persona_tags(tags))
+            return web.json_response(_preview_tags(tags))
         except Exception as e:
             logger.error(f"WebUI preview_persona_tags error: {e}")
             return web.json_response({"error": str(e)}, status=500)
@@ -180,9 +139,7 @@ def register(routes, app_components):
 
     @routes.post("/api/persona/{persona_id}")
     async def update_persona(request):
-        """更新人设字段。body: {"fields": {field: value, ...}}。
-        fields 的 key 必须在 USER_FIELDS ∪ ADVANCED_FIELDS 内。
-        """
+        """更新人设字段。"""
         persona_id = request.match_info["persona_id"]
         try:
             persona = app_components.persona_loader.get(persona_id)
@@ -205,19 +162,7 @@ def register(routes, app_components):
 
     @routes.post("/api/persona")
     async def create_persona(request):
-        """新建人设。
-
-        body: {"id"?, "name", "description"?, "personality"?, "drafts"?}
-
-        - `id` 可省略：缺省时由 name 生成（中文取拼音不可靠，退化为
-          "persona_" + 短哈希），避免让用户去想技术 ID
-        - `personality` 是性格标签列表（见 GET /api/persona/tags），
-          会被翻译成具体行为规则合入人设
-        - `drafts` 可选，{"speaking"?, "emotion"?, "relationship"?} ——
-          用户在「点选标签 → 预览草稿」之后**改过的那三段文本**。带了这个
-          就直接写，不再用标签重新翻译一遍：用户改过的东西不能被标签覆盖。
-        - `description` 可选，写入 background 字段
-        """
+        """新建人设。"""
         try:
             body = await request.json()
             persona_id = str(body.get("id") or "").strip()
@@ -225,12 +170,9 @@ def register(routes, app_components):
             if not name:
                 return web.json_response({"error": "name required"}, status=400)
 
-            # id 缺省时自动生成（用户只该关心名字，不该去想技术 ID）
             generated = False
             if not persona_id:
                 base = "".join(c for c in name.lower() if c.isalnum()) or "persona"
-                # 纯数字/纯中文的 name 会退化成 "1_988fe8" 这种没意义的前缀，
-                # 也会让磁盘文件名难以辨认。以字母开头才用作前缀。
                 if not (base.isascii() and base[0].isalpha()):
                     base = "persona"
                 base = base[:57]
@@ -261,12 +203,9 @@ def register(routes, app_components):
             if description:
                 persona.background = description
             if personality or drafts:
-                # 性格标签 → 具体行为规则（与 CLI setup_wizard 同一份翻译表）
                 from core.persona.tags import apply_drafts, apply_persona_tags
 
                 merged = apply_persona_tags(persona.model_dump(), personality)
-                # 用户改过的草稿优先：在标签翻译**之后**再覆盖一次。
-                # 顺序不能反 —— 反了就等于「标签覆盖用户」，那预览就没有意义了。
                 apply_drafts(merged, drafts)
                 persona = Persona(**merged)
             loader.add(persona)
@@ -287,9 +226,7 @@ def register(routes, app_components):
 
     @routes.delete("/api/persona/{persona_id}")
     async def delete_persona(request):
-        """删除人设。不允许删除 DEFAULT_PERSONA_ID 或最后一个人设。
-        T13: PersonaLoader.delete 自动清理 avatar 孤儿文件。
-        """
+        """删除人设。不允许删除 DEFAULT_PERSONA_ID 或最后一个人设。"""
         persona_id = request.match_info["persona_id"]
         if not _is_valid_persona_id(persona_id):
             return web.json_response({"error": "invalid persona_id"}, status=400)
@@ -327,13 +264,9 @@ def register(routes, app_components):
         logger.info(f"WebUI persona deleted: {persona_id}")
         return web.json_response({"ok": True})
 
-    # ────────── 人设头像 ──────────
-
     @routes.post("/api/persona/{persona_id}/avatar")
     async def upload_persona_avatar(request):
-        """上传人设头像。multipart/form-data, field 'file', <2MB, png/jpg/webp。
-        保存为 data/avatars/{persona_id}.{ext}，更新 personas.json 的 avatar 字段。
-        """
+        """上传人设头像。multipart/form-data, field 'file', <2MB, png/jpg/webp。"""
         persona_id = request.match_info["persona_id"]
         if not _is_valid_persona_id(persona_id):
             return web.json_response({"error": "invalid persona_id"}, status=400)
@@ -389,7 +322,6 @@ def register(routes, app_components):
                     {"error": "file too large (max 2MB)"}, status=413
                 )
 
-            # 新文件通过大小校验后，再清理旧文件并原子替换（避免失败时丢失旧头像）
             for old in AVATAR_DIR.glob(f"{persona_id}.*"):
                 if old != temp_path and old != avatar_path:
                     old.unlink(missing_ok=True)
@@ -405,16 +337,13 @@ def register(routes, app_components):
 
     @routes.delete("/api/persona/{persona_id}/avatar")
     async def delete_persona_avatar(request):
-        """删除人设头像文件 + 清空 avatar 字段。
-        persona 不存在 → 404；但仍执行孤儿文件清理。
-        """
+        """删除人设头像文件 + 清空 avatar 字段。"""
         persona_id = request.match_info["persona_id"]
         if not _is_valid_persona_id(persona_id):
             return web.json_response({"error": "invalid persona_id"}, status=400)
         loader = app_components.persona_loader
         persona = loader.get(persona_id)
 
-        # 孤儿清理：即使 persona 已删，也尝试删文件（双重保险，T13 也做）
         AVATAR_DIR.mkdir(parents=True, exist_ok=True)
         for old in AVATAR_DIR.glob(f"{persona_id}.*"):
             old.unlink(missing_ok=True)
@@ -425,8 +354,6 @@ def register(routes, app_components):
         loader.update(persona_id, avatar="")
         logger.info(f"WebUI avatar deleted for {persona_id}")
         return web.json_response({"ok": True})
-
-    # ────────── 会话绑定 (Conversation Binding) ──────────
 
     @routes.get("/api/conversations")
     async def list_conversations(_request):
@@ -468,9 +395,7 @@ def register(routes, app_components):
 
     @routes.post("/api/conversations")
     async def create_conversation(request):
-        """创建会话绑定。body: {platform, account_id, contact_id, persona_id}。
-        三元组重复 → 409。
-        """
+        """创建会话绑定。"""
         try:
             body = await request.json()
         except Exception:
@@ -485,8 +410,6 @@ def register(routes, app_components):
                 {"error": "platform and persona_id are required"}, status=400
             )
 
-        # Web conversations are persona-scoped, so exposing contact_id in the
-        # UI adds no value. Keep the stored triple stable without user input.
         if platform == "web" and not contact_id:
             contact_id = persona_id
         elif not contact_id:
@@ -507,11 +430,7 @@ def register(routes, app_components):
 
     @routes.patch("/api/conversations/{conversation_id}")
     async def update_conversation(request):
-        """更新会话绑定。body: {persona_id?, title?}，至少传一个。不存在 → 404。
-
-        - persona_id：切换人设（非空串才生效）
-        - title：用户自定义备注名（可传空串清除，回退显示 persona name）
-        """
+        """更新会话绑定。"""
         conversation_id = request.match_info["conversation_id"]
         try:
             body = await request.json()
@@ -521,7 +440,6 @@ def register(routes, app_components):
         persona_id = body.get("persona_id")
         title = body.get("title")
 
-        # 至少一个可操作字段：persona_id 非空串，或 title 显式提供（含空串清除）
         if not persona_id and title is None:
             return web.json_response(
                 {"error": "persona_id or title is required"}, status=400
@@ -549,16 +467,10 @@ def register(routes, app_components):
 
     @routes.delete("/api/conversations/{conversation_id}")
     async def delete_conversation(request):
-        """删除会话绑定。不存在 → 404。
-
-        同时清空该对话关联的 chat_history（按 binding platform 推导 user_id，
-        调 chat_history.delete_user）。chat_history 清理失败不阻塞删除，
-        仅记 warning。
-        """
+        """删除会话绑定并在无其他会话共享时清理 chat_history。"""
         conversation_id = request.match_info["conversation_id"]
         try:
             store = app_components.conversation_store
-            # 先拿 binding（需要 platform/account_id/contact_id/persona_id 推导 user_id）
             binding = store.get(conversation_id)
             if not binding:
                 return web.json_response(
@@ -566,13 +478,10 @@ def register(routes, app_components):
                 )
             ok = store.delete(conversation_id)
             if not ok:
-                # 极少见：get 命中但 delete 失败（并发删除）
                 return web.json_response(
                     {"error": "conversation not found"}, status=404
                 )
 
-            # 清 chat_history（按 binding 推导存储 key，兼容 T13 web:default -> web_user；
-            # 仅当没有其他剩余会话共享同一存储 key 时才清空）
             chat_history = getattr(app_components, "chat_history", None)
             if chat_history is not None:
                 try:
@@ -604,6 +513,3 @@ def register(routes, app_components):
         except Exception as e:
             logger.error(f"WebUI delete_conversation error: {e}")
             return web.json_response({"error": str(e)}, status=500)
-
-    # ────────── WeChat 账号管理 + SSE 二维码登录 (T8) ──────────
-

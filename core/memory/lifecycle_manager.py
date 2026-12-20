@@ -4,16 +4,26 @@
 ``compute_forget_score`` 直接委托给生产用的 decay 公式，避免两套
 公式对同一批记忆给出互相矛盾的归档结论。
 
-输入是「dict 形态的记忆」（``Memory.to_dict()`` 的输出），
-时间字段一律是 ISO 字符串 —— 这里统一解析，绝不把字符串当 datetime 相减。
+输入支持「dict 形态的记忆」（``Memory.to_dict()`` 的输出）或 ``Memory`` 实例，
+时间字段一律是 ISO 字符串或 datetime —— 这里统一解析，绝不把字符串当 datetime 相减。
+优先读取生产字段 ``level`` 与 ``category``，同时向下兼容历史 ``importance`` / ``emotion`` 字典键。
 """
+
+from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from loguru import logger
 
+from .constants import (
+    ARCHIVE_AGE_DAYS,
+    DEFAULT_FORGET_THRESHOLD,
+    HIGH_EMOTION_INTENSITY,
+    LOW_ACCESS_THRESHOLD,
+)
 from .decay import MemoryDecaySystem
 from .models import Memory, parse_datetime
 
@@ -30,6 +40,12 @@ class MemorySummary:
     topic: str
 
 
+def _as_dict(memory: Memory | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(memory, Memory):
+        return memory.to_dict()
+    return memory
+
+
 class MemoryLifecycleManager:
     """记忆生命周期管理器
 
@@ -38,11 +54,11 @@ class MemoryLifecycleManager:
     - 报告：与归档候选使用同一条规则
     """
 
-    ARCHIVE_AGE_DAYS = 90
-    LOW_ACCESS_THRESHOLD = 3
-    HIGH_EMOTION_INTENSITY = 0.7
+    ARCHIVE_AGE_DAYS = ARCHIVE_AGE_DAYS
+    LOW_ACCESS_THRESHOLD = LOW_ACCESS_THRESHOLD
+    HIGH_EMOTION_INTENSITY = HIGH_EMOTION_INTENSITY
     # 与 MemoryDecaySystem 的默认 forget_threshold 保持一致
-    FORGET_SCORE_THRESHOLD = 1.0
+    FORGET_SCORE_THRESHOLD = DEFAULT_FORGET_THRESHOLD
 
     def __init__(self, decay: MemoryDecaySystem | None = None):
         self._decay = decay or MemoryDecaySystem()
@@ -57,7 +73,7 @@ class MemoryLifecycleManager:
     def compute_forget_score(
         self,
         memory_id: str,
-        memory: dict,
+        memory: Memory | dict[str, Any],
         current_time: datetime | None = None,
     ) -> float:
         """计算遗忘评分（委托生产用的 decay 公式）
@@ -65,7 +81,7 @@ class MemoryLifecycleManager:
         ``current_time`` 仅为兼容旧调用保留；decay 公式内部使用当前时间。
         """
         try:
-            payload = dict(memory)
+            payload = dict(_as_dict(memory))
             payload.setdefault("id", memory_id)
             # decay 用 fromisoformat 解析时间：datetime 实例会让它抛
             # TypeError 并把时间重置为 now（分数静默变 0）；带时区的字符串
@@ -81,7 +97,7 @@ class MemoryLifecycleManager:
         return self._decay.calculate_forget_score(mem)
 
     def mark_for_forgetting(
-        self, memory_ids: list[str], memories: dict[str, dict]
+        self, memory_ids: list[str], memories: dict[str, Memory | dict[str, Any]]
     ) -> list[str]:
         """标记应该遗忘的记忆（评分 ≥ FORGET_SCORE_THRESHOLD）"""
         marked: list[str] = []
@@ -101,7 +117,7 @@ class MemoryLifecycleManager:
 
         return marked
 
-    # ────────── 归档 ──────────
+    # ────────── 字段读取（优先 level / category，兼容旧 importance / emotion） ──────────
 
     def _age_days(self, memory: dict, now: datetime) -> int | None:
         created = parse_datetime(memory.get("created_at"))
@@ -111,8 +127,13 @@ class MemoryLifecycleManager:
 
     @staticmethod
     def _emotion_intensity(memory: dict) -> float:
-        emotion = memory.get("emotion") or {}
-        return float(emotion.get("intensity", 0.5)) if emotion else 0.5
+        emotion = memory.get("emotion")
+        if isinstance(emotion, dict):
+            try:
+                return float(emotion.get("intensity", 0.5))
+            except (TypeError, ValueError):
+                return 0.5
+        return 0.5
 
     @staticmethod
     def _level_of(memory: dict) -> int:
@@ -121,12 +142,74 @@ class MemoryLifecycleManager:
         except (TypeError, ValueError):
             return 1
 
-    def is_archive_candidate(self, memory: dict, now: datetime) -> bool:
+    @staticmethod
+    def _importance_score(memory: dict) -> float:
+        """读取归一化重要度（0.0~1.0）。
+
+        生产 ``Memory.to_dict()`` 使用 ``level`` (1..5)，按 ``level / 5.0`` 映射；
+        若为仅含旧键 ``importance`` 的字典则平滑回退。
+        """
+        raw_level = memory.get("level")
+        if raw_level is not None:
+            try:
+                return max(0.0, min(1.0, float(raw_level) / 5.0))
+            except (TypeError, ValueError):
+                pass
+        raw_importance = memory.get("importance")
+        if raw_importance is not None:
+            try:
+                return max(0.0, min(1.0, float(raw_importance)))
+            except (TypeError, ValueError):
+                pass
+        return 0.5
+
+    @staticmethod
+    def _topic_of(memory: dict) -> str:
+        """聚类主题：优先 tags[0] -> 生产 category -> 历史 emotion.type -> 'other'。"""
+        tags = memory.get("tags") or []
+        if tags:
+            first_tag = str(tags[0]).strip()
+            if first_tag:
+                return first_tag
+
+        category = str(memory.get("category") or "").strip()
+        emotion = memory.get("emotion")
+        emotion_type = (
+            str(emotion.get("type") or "").strip()
+            if isinstance(emotion, dict)
+            else ""
+        )
+
+        if category and category != "other":
+            return category
+        if emotion_type:
+            return emotion_type
+        if category:
+            return category
+        return "neutral"
+
+    @staticmethod
+    def _emotion_tag_of(memory: dict) -> str | None:
+        """提取摘要标签：兼容历史 ``emotion.type``，并支持生产 ``category``。"""
+        emotion = memory.get("emotion")
+        if isinstance(emotion, dict):
+            emo_type = emotion.get("type")
+            if emo_type:
+                return str(emo_type)
+        category = str(memory.get("category") or "").strip()
+        if category == "emotion":
+            return "emotion"
+        return None
+
+    # ────────── 归档 ──────────
+
+    def is_archive_candidate(self, memory: Memory | dict[str, Any], now: datetime) -> bool:
         """归档候选（报告与归档共用）。"""
+        mem = _as_dict(memory)
         return self._archive_candidate(
-            memory,
-            self._age_days(memory, now),
-            self._emotion_intensity(memory),
+            mem,
+            self._age_days(mem, now),
+            self._emotion_intensity(mem),
         )
 
     def _archive_candidate(
@@ -148,27 +231,36 @@ class MemoryLifecycleManager:
             return False
         return emotion_intensity <= self.HIGH_EMOTION_INTENSITY
 
-    def archive_old_memories(self, memories: dict[str, dict]) -> list[MemorySummary]:
+    def archive_old_memories(
+        self, memories: dict[str, Memory | dict[str, Any]]
+    ) -> list[MemorySummary]:
         """将归档候选聚类并生成摘要"""
         summaries: list[MemorySummary] = []
         now = datetime.now()
+        normalized = {mid: _as_dict(mem) for mid, mem in memories.items()}
 
         candidates = [
             (mem_id, mem)
-            for mem_id, mem in memories.items()
+            for mem_id, mem in normalized.items()
             if self.is_archive_candidate(mem, now)
         ]
         if not candidates:
             return summaries
 
         for topic, cluster_ids in self._cluster_memories(candidates).items():
-            cluster_memories = [memories[mid] for mid in cluster_ids if mid in memories]
+            cluster_memories = [normalized[mid] for mid in cluster_ids if mid in normalized]
             if not cluster_memories:
                 continue
 
             avg_importance = sum(
-                m.get("importance", 0.5) for m in cluster_memories
+                self._importance_score(m) for m in cluster_memories
             ) / len(cluster_memories)
+
+            emotion_tags: list[str] = []
+            for m in cluster_memories:
+                tag = self._emotion_tag_of(m)
+                if tag is not None:
+                    emotion_tags.append(tag)
 
             summaries.append(
                 MemorySummary(
@@ -176,11 +268,7 @@ class MemoryLifecycleManager:
                     summary_content=self._simple_summary(cluster_memories),
                     created_at=now,
                     importance_score=avg_importance,
-                    emotion_tags=[
-                        m.get("emotion", {}).get("type")
-                        for m in cluster_memories
-                        if m.get("emotion")
-                    ],
+                    emotion_tags=emotion_tags,
                     topic=topic,
                 )
             )
@@ -192,9 +280,7 @@ class MemoryLifecycleManager:
     ) -> dict[str, list[str]]:
         clusters: dict[str, list[str]] = defaultdict(list)
         for mem_id, mem in memories:
-            tags = mem.get("tags") or []
-            emotion = mem.get("emotion") or {}
-            topic = tags[0] if tags else emotion.get("type", "neutral")
+            topic = self._topic_of(mem)
             clusters[topic].append(mem_id)
         return dict(clusters)
 
@@ -215,7 +301,9 @@ class MemoryLifecycleManager:
 
     # ────────── 报告 ──────────
 
-    def get_lifecycle_report(self, memories: dict[str, dict]) -> dict:
+    def get_lifecycle_report(
+        self, memories: dict[str, Memory | dict[str, Any]]
+    ) -> dict:
         """生命周期报告 —— 分桶规则与 archive_old_memories 完全一致"""
         now = datetime.now()
         report = {
@@ -227,7 +315,8 @@ class MemoryLifecycleManager:
             "forget_candidates": 0,
         }
 
-        for mem_id, mem in memories.items():
+        for mem_id, raw_mem in memories.items():
+            mem = _as_dict(raw_mem)
             age_days = self._age_days(mem, now)
             if age_days is None:
                 continue

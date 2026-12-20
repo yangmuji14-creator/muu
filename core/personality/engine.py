@@ -16,7 +16,6 @@ import json
 import math
 import sqlite3
 import threading
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,6 +25,7 @@ from loguru import logger
 
 from core.social.affection.constants import MAX_DIMENSION, MIN_DIMENSION
 from core.social.affection.mapper import AffectionMapper
+from core.storage.db import get_connection, get_db, get_db_path
 
 
 @dataclass
@@ -107,7 +107,6 @@ class PersonalityEngine:
     def __init__(self, data_dir: str | Path):
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
-        from core.storage.db import get_db_path
         self._db_path = get_db_path(self._data_dir)
         self._local = threading.local()
         self._cache: dict[str, PersonalityState] = {}
@@ -116,14 +115,14 @@ class PersonalityEngine:
 
     @property
     def _conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
-            from core.storage.db import open_db
-            self._local.conn = open_db(self._db_path)
-        return self._local.conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(conn, "_closed", False):
+            conn = get_connection(self._db_path)
+            self._local.conn = conn
+        return conn
 
     def _init_db(self):
-        from core.storage.db import open_db
-        with closing(open_db(self._db_path)) as conn, conn:
+        with get_db(self._db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS personalities (
                     user_id TEXT PRIMARY KEY,
@@ -288,11 +287,11 @@ class PersonalityEngine:
         return PersonalityState()
 
     def _save(self, user_id: str, state: PersonalityState) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO personalities (user_id, state) VALUES (?, ?)",
-            (user_id, json.dumps(state.to_dict(), ensure_ascii=False)),
-        )
-        self._conn.commit()
+        with get_db(self._db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO personalities (user_id, state) VALUES (?, ?)",
+                (user_id, json.dumps(state.to_dict(), ensure_ascii=False)),
+            )
 
     def close(self):
         if hasattr(self._local, "conn") and self._local.conn:
@@ -300,5 +299,8 @@ class PersonalityEngine:
                 self._local.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
                 pass
-            self._local.conn.close()
+            try:
+                self._local.conn.close()
+            except Exception:
+                pass
             self._local.conn = None

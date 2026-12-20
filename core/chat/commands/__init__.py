@@ -6,7 +6,8 @@
   COMMANDS       — 命令注册表
 """
 
-from core.chat.commands.handler import CommandHandler
+from __future__ import annotations
+
 from core.chat.commands.colors import Colors
 from core.chat.commands.registry import COMMANDS
 
@@ -15,3 +16,11 @@ __all__ = [
     "Colors",
     "COMMANDS",
 ]
+
+
+def __getattr__(name: str):
+    if name == "CommandHandler":
+        from core.chat.commands.handler import CommandHandler
+
+        return CommandHandler
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
